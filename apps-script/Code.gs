@@ -5,27 +5,45 @@
  * Telegram bot webhook  -> POST ?r=tg&p=KEY : /start <click_id>, replies with the offer button, sends Lead to Meta
  * Partner postback      -> ?r=pb            : reg / dep -> CompleteRegistration / Purchase to Meta
  * Stats                 -> ?r=stats         : funnel by product and campaign (JSON), /stats in the bot for admins
+ * Channel mode          -> ?r=join          : saves the click + returns a personal invite link to the brand's channel;
+ *                          the bot (admin of the channel) sees who joined by which link and sends Subscribe to Meta
  *
  * All settings and tokens live in Script Properties -> CONFIG (JSON), see README.
  */
 
+// New columns are only ever added at the end, so old rows and dashboard formulas keep working.
 var SHEETS = {
-  clicks: ['ts', 'product', 'click_id', 'fbclid', 'fbc', 'fbp', 'ip', 'ua', 'utm_source', 'utm_campaign', 'utm_content', 'utm_term', 'to_bot_ts'],
-  starts: ['ts', 'product', 'user_key', 'tg_id', 'click_id', 'lead_status'],
-  conversions: ['ts', 'product', 'event_id', 'click_id', 'event', 'value', 'currency', 'capi_status'],
-  funnel: ['product', 'campaign', 'clicks', 'to_bot', 'bot_starts', 'start_rate', 'regs', 'deps', 'dep_sum'],
+  clicks: ['ts', 'product', 'click_id', 'fbclid', 'fbc', 'fbp', 'ip', 'ua', 'utm_source', 'utm_campaign', 'utm_content', 'utm_term', 'to_bot_ts', 'invite_link'],
+  starts: ['ts', 'product', 'user_key', 'tg_id', 'click_id', 'lead_status', 'reminders', 'last_remind_ts', 'blocked', 'lead_tries'],
+  conversions: ['ts', 'product', 'event_id', 'click_id', 'event', 'value', 'currency', 'capi_status', 'tries', 'event_time'],
+  funnel: ['product', 'campaign', 'clicks', 'to_bot', 'bot_starts', 'start_rate', 'regs', 'deps', 'dep_sum', 'ftds', 'subs', 'unsubs'],
+  joins: ['ts', 'product', 'user_key', 'tg_id', 'click_id', 'via', 'capi_status', 'left_ts', 'tries'],
   log: ['ts', 'level', 'message']
 };
 
-var EVENT_MAP = { reg: 'CompleteRegistration', dep: 'Purchase', ftd: 'Purchase' };
+// What goes to Meta for each postback type. Override per product with "events" in CONFIG.
+// ftd sends two events: Purchase (so ROAS counts every deposit) and FirstDeposit (a clean event to optimise on).
+var DEFAULT_EVENTS = { reg: ['CompleteRegistration'], ftd: ['Purchase', 'FirstDeposit'], dep: ['Purchase'] };
+var POSTBACK_TYPES = { reg: 1, ftd: 1, dep: 1 };
 var ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
+var MAX_TRIES = 4;               // CAPI attempts per event (first send + retries from the 15-minute job)
+var MAX_EVENT_AGE = 7 * 86400;   // Meta rejects events older than 7 days
+var REMINDERS_PER_RUN = 150;
+var LATE_REMINDER_MS = 6 * 3600000; // a reminder more than 6 hours late is skipped
 
 var DEFAULT_TEXTS = {
   bot_welcome: '<b>Your welcome bonus is ready</b>\n\nTap the button below, sign up and make your first deposit to activate it.',
   bot_button: 'Get my bonus',
   bot_remind: 'Your bonus is still waiting for you, tap the button to claim it.',
-  bot_photo: '' // optional banner image URL shown with the welcome message
+  bot_remind_1: '',   // first follow-up for people who opened the bot but did not sign up (falls back to bot_remind)
+  bot_remind_2: '',   // second follow-up
+  bot_photo: '',      // optional banner image URL shown with the welcome message
+  join_dm: '',        // channel "request" mode: optional message the bot sends right after approving the join
+  dm_button: ''       // its button text (the button links to dm_button_url)
 };
+
+// Hours after /start when people who still have no registration get a reminder. [] turns reminders off.
+var DEFAULT_REMINDERS = [3, 24];
 
 // ---------- config ----------
 
@@ -60,12 +78,22 @@ function text(p, name) {
   return (p.texts && p.texts[name]) || DEFAULT_TEXTS[name];
 }
 
+function eventNames(p, type) {
+  var e = p.events && p.events[type] !== undefined ? p.events[type] : DEFAULT_EVENTS[type];
+  return e ? [].concat(e).filter(Boolean) : [];
+}
+
+function reminderHours(p) {
+  return (p.reminders !== undefined ? p.reminders : DEFAULT_REMINDERS).map(Number).filter(function (h) { return h > 0; });
+}
+
 // ---------- sheets ----------
 
 function ss() {
   return SpreadsheetApp.getActiveSpreadsheet(); // the script is bound to the Google Sheet (Extensions -> Apps Script)
 }
 
+var _headersChecked = {};
 function sheet(name) {
   var book = ss();
   var sh = book.getSheetByName(name);
@@ -73,7 +101,12 @@ function sheet(name) {
     sh = book.insertSheet(name);
     sh.appendRow(SHEETS[name]);
     sh.setFrozenRows(1);
+  } else if (!_headersChecked[name]) {
+    // an older version of the script made this sheet: add the new column names at the end
+    var head = sh.getRange(1, 1, 1, SHEETS[name].length).getValues()[0];
+    if (String(head[SHEETS[name].length - 1]) !== SHEETS[name][SHEETS[name].length - 1]) sh.getRange(1, 1, 1, SHEETS[name].length).setValues([SHEETS[name]]);
   }
+  _headersChecked[name] = true;
   return sh;
 }
 
@@ -118,7 +151,7 @@ function sha256(s) {
     .map(function (b) { return ('0' + (b & 0xff).toString(16)).slice(-2); }).join('');
 }
 
-function capi(p, eventName, eventId, click, extra, tgId) {
+function capi(p, eventName, eventId, click, extra, tgId, eventTime) {
   if (!p.pixel_id || !p.capi_token) return '';
   var ud = {};
   if (click) {
@@ -128,16 +161,26 @@ function capi(p, eventName, eventId, click, extra, tgId) {
     if (click.ua) ud.client_user_agent = String(click.ua);
   }
   if (tgId) ud.external_id = [sha256('tg:' + tgId)];
+  if (!ud.fbc && !ud.fbp && !ud.external_id) return 'no_user';
+  // with a landing click the event is a website event; a user who found the bot on their own converts in "chat"
+  var web = !!(click && click.ua);
   var ev = {
-    event_name: eventName, event_time: Math.floor(Date.now() / 1000), event_id: eventId,
-    action_source: 'website', event_source_url: p.landing_url || '', user_data: ud
+    event_name: eventName, event_time: eventTime || Math.floor(Date.now() / 1000), event_id: eventId,
+    action_source: web ? 'website' : 'chat', user_data: ud
   };
+  if (web) ev.event_source_url = p.landing_url || '';
   if (extra) ev.custom_data = extra;
   var body = { data: [ev] };
   if (p.test_event_code) body.test_event_code = p.test_event_code;
-  var r = UrlFetchApp.fetch('https://graph.facebook.com/' + cfg().graph_version + '/' + p.pixel_id + '/events?access_token=' + encodeURIComponent(p.capi_token), {
-    method: 'post', contentType: 'application/json', payload: JSON.stringify(body), muteHttpExceptions: true
-  });
+  var r;
+  try {
+    r = UrlFetchApp.fetch('https://graph.facebook.com/' + cfg().graph_version + '/' + p.pixel_id + '/events?access_token=' + encodeURIComponent(p.capi_token), {
+      method: 'post', contentType: 'application/json', payload: JSON.stringify(body), muteHttpExceptions: true
+    });
+  } catch (err) {
+    log('error', p.key + ' CAPI ' + eventName + ' ' + eventId + ' network ' + err);
+    return 'net_error';
+  }
   var code = r.getResponseCode();
   if (code !== 200) log('error', p.key + ' CAPI ' + eventName + ' ' + eventId + ' ' + code + ' ' + r.getContentText().slice(0, 300));
   return code;
@@ -161,6 +204,7 @@ function doGet(e) {
   var q = (e && e.parameter) || {};
   try {
     if (q.r === 'click') return json(saveClick(q));
+    if (q.r === 'join') return json(joinLink(q));
     if (q.r === 'pb') return json(postback(q));
     if (q.r === 'stats') return json(statsApi(q));
     return json({ ok: true, service: 'mbr-bridge-beta' });
@@ -214,9 +258,115 @@ function saveClick(q) {
       return { ok: true, updated: true };
     }
     sh.appendRow([now(), p.key, q.cid, q.fbclid || '', q.fbc || '', q.fbp || '', q.ip || '', (q.ua || '').slice(0, 400),
-      q.utm_source || '', q.utm_campaign || '', q.utm_content || '', q.utm_term || '', q.go === '1' ? now() : '']);
+      q.utm_source || '', q.utm_campaign || '', q.utm_content || '', q.utm_term || '', q.go === '1' ? now() : '', '']);
     return { ok: true };
   });
+}
+
+// ---------- channel mode: personal invite links ----------
+
+function isChannel(p) { return p && p.mode === 'channel'; }
+function joinMode(p) { return (p && p.join) || 'link'; }
+
+/**
+ * Landing asks for the visitor's own invite link to the channel. One link per click:
+ * "link" mode = joins at once (member_limit 1, so a shared link works for one person only),
+ * "request" mode = a join request the bot approves at once (it then knows the user before they are in).
+ * The link's name is the click id, so the join is tied to the ad click.
+ */
+function joinLink(q) {
+  var p = product(q.p);
+  if (!isChannel(p) || joinMode(p) === 'bot' || !p.channel_id) return { ok: false, reason: 'not a channel product' };
+  var saved = saveClick(q);
+  if (!saved.ok) return saved;
+  var sh = sheet('clicks');
+  var row = findRow(sh, 3, q.cid);
+  var c = row ? rowObj(sh, 'clicks', row) : {};
+  if (c.invite_link) return { ok: true, link: String(c.invite_link) };
+  var payload = { chat_id: p.channel_id, name: String(q.cid).slice(0, 32) };
+  if (joinMode(p) === 'request') payload.creates_join_request = true; else payload.member_limit = 1;
+  var r = tg(p, 'createChatInviteLink', payload);
+  var link = '';
+  try { link = r && r.getResponseCode() === 200 ? JSON.parse(r.getContentText()).result.invite_link : ''; } catch (e) { link = ''; }
+  if (!link) return { ok: false, reason: 'invite link failed', fallback: p.channel_url || '' };
+  if (row) sh.getRange(row, 14).setValue(link);
+  return { ok: true, link: link };
+}
+
+function productByChat(chatId) {
+  var ps = cfg().products;
+  for (var k in ps) if (String(ps[k].channel_id) === String(chatId)) return product(k);
+  return null;
+}
+
+var IN_STATUSES = { member: 1, administrator: 1, creator: 1 };
+function isIn(m) { return !!m && (IN_STATUSES[m.status] || (m.status === 'restricted' && m.is_member)); }
+
+/** Joined by one of our links (name = click id), or by any way after opening the bot ("bot" mode / organic). */
+function clickForJoin(p, link, tgId) {
+  if (link && link.name && ID_RE.test(link.name)) return { cid: String(link.name), via: joinMode(p) === 'request' ? 'request' : 'link' };
+  var starts = sheet('starts');
+  var row = findRow(starts, 3, p.key + ':' + tgId);
+  var cid = row ? String(rowObj(starts, 'starts', row).click_id || '') : '';
+  return { cid: cid, via: cid ? 'bot' : 'organic' };
+}
+
+/** One subscriber = one Subscribe to Meta, however many times they leave and come back. */
+function recordJoin(p, tgId, cid, via) {
+  var joins = sheet('joins');
+  var userKey = p.key + ':' + tgId;
+  var res = withLock(function () {
+    var row = findRow(joins, 3, userKey);
+    if (row) {
+      var j = rowObj(joins, 'joins', row);
+      if (j.left_ts) joins.getRange(row, 8).setValue(''); // came back: counted as subscribed again, no second event
+      return null;
+    }
+    joins.appendRow([now(), p.key, userKey, String(tgId), cid || '', via, '', '', 1]);
+    return { row: joins.getLastRow() };
+  });
+  if (!res) return null;
+  var click = cid ? getClick(cid) : null;
+  var status = 'no_click';
+  if (click && click.product === p.key) status = capi(p, p.subscribe_event || 'Subscribe', 'sub_' + p.key + '_' + tgId, click, null, tgId) || 'no_capi';
+  joins.getRange(res.row, 7).setValue(status);
+  return status;
+}
+
+function recordLeave(p, tgId) {
+  var joins = sheet('joins');
+  var row = findRow(joins, 3, p.key + ':' + tgId);
+  if (row) joins.getRange(row, 8).setValue(now());
+}
+
+function handleJoinRequest(r) {
+  var p = productByChat(r.chat && r.chat.id);
+  if (!p || !r.from) return;
+  tg(p, 'approveChatJoinRequest', { chat_id: r.chat.id, user_id: r.from.id });
+  var j = clickForJoin(p, r.invite_link, r.from.id);
+  recordJoin(p, r.from.id, j.cid, j.via);
+  // the personal link did its job: nobody else can use it
+  if (r.invite_link && r.invite_link.invite_link && j.via === 'request') tg(p, 'revokeChatInviteLink', { chat_id: r.chat.id, invite_link: r.invite_link.invite_link });
+  // within 5 minutes of a join request the bot may write to the person: optional welcome with a button
+  var dm = text(p, 'join_dm');
+  if (dm && r.user_chat_id) {
+    var m = { chat_id: r.user_chat_id, text: dm, parse_mode: 'HTML' };
+    if (p.dm_button_url) m.reply_markup = { inline_keyboard: [[{ text: text(p, 'dm_button') || 'Open', url: String(p.dm_button_url).replace('{click_id}', encodeURIComponent(j.cid || ('tg' + r.from.id))) }]] };
+    tg(p, 'sendMessage', m);
+  }
+}
+
+function handleChatMember(u) {
+  var p = productByChat(u.chat && u.chat.id);
+  var user = u.new_chat_member && u.new_chat_member.user;
+  if (!p || !user || user.is_bot) return;
+  var was = isIn(u.old_chat_member), now_ = isIn(u.new_chat_member);
+  if (!was && now_) {
+    var j = clickForJoin(p, u.invite_link, user.id);
+    recordJoin(p, user.id, j.cid, j.via);
+  } else if (was && !now_) {
+    recordLeave(p, user.id);
+  }
 }
 
 function getClick(cid) {
@@ -232,6 +382,9 @@ function handleUpdate(p, upd) {
   var dupKey = 'u:' + p.key + ':' + upd.update_id;
   if (upd.update_id && cache.get(dupKey)) return; // Telegram re-sent the same update
   if (upd.update_id) cache.put(dupKey, '1', 21600);
+
+  if (upd.chat_join_request) return handleJoinRequest(upd.chat_join_request);
+  if (upd.chat_member) return handleChatMember(upd.chat_member);
 
   var msg = upd.message || {};
   var chatId = msg.chat && msg.chat.id;
@@ -277,6 +430,7 @@ function handleUpdate(p, upd) {
     if (click && click.product === p.key) {
       var code = capi(p, p.lead_event || 'Lead', 'lead_' + res.cid, click, null, tgId);
       starts.getRange(res.row, 6).setValue(code || 'no_capi');
+      starts.getRange(res.row, 10).setValue(1);
     } else {
       starts.getRange(res.row, 6).setValue('no_click');
     }
@@ -294,33 +448,175 @@ function sendWelcome(p, chatId, subId) {
 
 // ---------- partner postback ----------
 
+/**
+ * Finds who a sub id belongs to: an ad click id, or "tg<telegram id>" for people who opened the bot without an ad.
+ * Returns { product, click, tgId } or null.
+ */
+function resolveSub(sub) {
+  sub = String(sub || '');
+  if (!sub) return null;
+  var starts = sheet('starts');
+  var click = getClick(sub);
+  if (click) {
+    var sRow = findRow(starts, 5, sub);
+    return { product: click.product, click: click, tgId: sRow ? rowObj(starts, 'starts', sRow).tg_id : '' };
+  }
+  var m = /^tg(\d{3,15})$/.exec(sub);
+  if (!m) return null;
+  var row = findRow(starts, 4, m[1]);
+  if (!row) return null;
+  var s = rowObj(starts, 'starts', row);
+  return { product: s.product, click: null, tgId: s.tg_id };
+}
+
+/** Partner timestamp (unix seconds or ms) if it is sane, otherwise now. */
+function eventTime(ts) {
+  var nowSec = Math.floor(Date.now() / 1000);
+  var t = Number(ts);
+  if (!t) return nowSec;
+  if (t > 1e12) t = Math.floor(t / 1000);
+  return t <= nowSec + 60 && nowSec - t < MAX_EVENT_AGE ? Math.min(t, nowSec) : nowSec;
+}
+
+/** Sends every Meta event of one conversion row. Returns the worst status (200 only if all went through). */
+function sendConversion(p, type, baseId, who, value, currency, when) {
+  var names = eventNames(p, type);
+  if (!names.length) return 'skipped';
+  var extra = type === 'reg' ? null : { value: value, currency: currency };
+  var status = 200;
+  names.forEach(function (name, i) {
+    var code = capi(p, name, i ? baseId + '_' + name : baseId, who.click, extra, who.tgId, when);
+    if (code !== 200 && status === 200) status = code || 'no_capi';
+  });
+  return status;
+}
+
 function postback(q) {
   if (!cfg().postback_secret || q.secret !== cfg().postback_secret) return { ok: false, reason: 'forbidden' };
-  var event = String(q.event || '').toLowerCase();
-  if (!EVENT_MAP[event]) return { ok: false, reason: 'event must be reg or dep' };
-  var click = getClick(q.sub_id);
-  if (!click) return { ok: false, reason: 'unknown sub_id' };
-  var p = product(click.product);
+  var type = String(q.event || '').toLowerCase();
+  if (!POSTBACK_TYPES[type]) return { ok: false, reason: 'event must be reg, ftd or dep' };
+  var sub = String(q.sub_id || '');
+  var who = resolveSub(sub);
+  if (!who) return { ok: false, reason: 'unknown sub_id' };
+  var p = product(who.product);
   if (!p) return { ok: false, reason: 'unknown product' };
 
-  var eventId = event + '_' + (q.tx || q.sub_id);
-  var extra = null;
-  if (EVENT_MAP[event] === 'Purchase') extra = { value: parseFloat(q.amount) || 0, currency: String(q.currency || 'USD').toUpperCase() };
+  var value = 0, currency = '';
+  if (type !== 'reg') {
+    value = parseFloat(q.amount) || 0;
+    currency = String(q.currency || p.currency || 'USD').toUpperCase();
+  }
+  // one key per registration, one key per deposit transaction: repeated postbacks never count twice
+  var txKey = q.tx ? String(q.tx) : sub + '_' + value + '_' + Utilities.formatDate(new Date(), 'UTC', 'yyyyMMddHH');
+  var baseId = type === 'reg' ? 'reg_' + sub : 'dep_' + txKey;
+  var when = eventTime(q.ts);
 
   var conv = sheet('conversions');
-  var row = withLock(function () {
-    if (findRow(conv, 3, eventId)) return 0;
-    conv.appendRow([now(), p.key, eventId, String(q.sub_id), event, extra ? extra.value : '', extra ? extra.currency : '', '']);
-    return conv.getLastRow();
+  var res = withLock(function () {
+    if (findRow(conv, 3, baseId)) return null;
+    // the first deposit of a user is the FTD, even if the partner only knows "dep"
+    if (type === 'dep') {
+      var all = conv.getDataRange().getValues();
+      var had = all.some(function (r) { return String(r[3]) === sub && (r[4] === 'ftd' || r[4] === 'dep'); });
+      if (!had) type = 'ftd';
+    }
+    conv.appendRow([now(), p.key, baseId, sub, type, type === 'reg' ? '' : value, currency, '', 1, when]);
+    return { row: conv.getLastRow(), type: type };
   });
-  if (!row) return { ok: true, duplicate: true };
+  if (!res) return { ok: true, duplicate: true };
 
+  var status = sendConversion(p, res.type, baseId, who, value, currency, when);
+  conv.getRange(res.row, 8).setValue(status);
+  return { ok: true, event: res.type, capi_status: status === 'skipped' ? null : status };
+}
+
+// ---------- background job: retries and reminders ----------
+
+function retryable(status) {
+  var s = String(status);
+  return s !== '' && s !== '200' && s !== 'no_capi' && s !== 'skipped' && s !== 'no_click' && s !== 'no_user' && !/^4\d\d$/.test(s);
+}
+
+/** Re-sends Meta events that failed for network or server reasons (5xx). 4xx means bad data, those are not retried. */
+function retryCapi() {
+  var sent = 0;
+  var conv = sheet('conversions');
+  var rows = conv.getDataRange().getValues();
+  for (var i = 1; i < rows.length; i++) {
+    var r = rows[i];
+    if (!retryable(r[7]) || (Number(r[8]) || 1) >= MAX_TRIES) continue;
+    var when = Number(r[9]) || Math.floor(new Date(r[0]).getTime() / 1000);
+    if (Date.now() / 1000 - when > MAX_EVENT_AGE - 3600) continue;
+    var p = product(r[1]); var who = resolveSub(r[3]);
+    if (!p || !who) continue;
+    var status = sendConversion(p, r[4], r[2], who, Number(r[5]) || 0, r[6] || 'USD', when);
+    conv.getRange(i + 1, 8, 1, 2).setValues([[status, (Number(r[8]) || 1) + 1]]);
+    sent++;
+  }
+  var joins = sheet('joins');
+  var jrows = joins.getDataRange().getValues();
+  for (var k = 1; k < jrows.length; k++) {
+    var jr = jrows[k];
+    if (!jr[4] || !retryable(jr[6]) || (Number(jr[8]) || 1) >= MAX_TRIES) continue;
+    var jp = product(jr[1]); var jc = getClick(jr[4]);
+    if (!jp || !jc || jc.product !== jp.key) continue;
+    var jt = Math.floor(new Date(jr[0]).getTime() / 1000);
+    if (Date.now() / 1000 - jt > MAX_EVENT_AGE - 3600) continue;
+    var jcode = capi(jp, jp.subscribe_event || 'Subscribe', 'sub_' + jp.key + '_' + jr[3], jc, null, jr[3], jt);
+    joins.getRange(k + 1, 7).setValue(jcode || 'no_capi');
+    joins.getRange(k + 1, 9).setValue((Number(jr[8]) || 1) + 1);
+    sent++;
+  }
   var starts = sheet('starts');
-  var sRow = findRow(starts, 5, q.sub_id);
-  var tgId = sRow ? rowObj(starts, 'starts', sRow).tg_id : '';
-  var code = capi(p, EVENT_MAP[event], eventId, click, extra, tgId);
-  conv.getRange(row, 8).setValue(code || 'no_capi');
-  return { ok: true, capi_status: code || null };
+  var srows = starts.getDataRange().getValues();
+  for (var j = 1; j < srows.length; j++) {
+    var s = srows[j];
+    // "no_click": /start came a moment before the landing saved the click, the Lead goes out once the click is there
+    if (!s[4] || !(retryable(s[5]) || String(s[5]) === 'no_click') || (Number(s[9]) || 1) >= MAX_TRIES) continue;
+    var sp = product(s[1]); var click = getClick(s[4]);
+    if (!sp || !click || click.product !== sp.key) continue;
+    if (Date.now() - new Date(s[0]).getTime() > (MAX_EVENT_AGE - 3600) * 1000) continue;
+    var code = capi(sp, sp.lead_event || 'Lead', 'lead_' + s[4], click, null, s[3], Math.floor(new Date(s[0]).getTime() / 1000));
+    starts.getRange(j + 1, 6).setValue(code || 'no_capi');
+    starts.getRange(j + 1, 10).setValue((Number(s[9]) || 1) + 1);
+    sent++;
+  }
+  return sent;
+}
+
+/** Follow-ups in the bot for people who opened it but have no registration yet. */
+function sendReminders() {
+  var starts = sheet('starts');
+  var rows = starts.getDataRange().getValues();
+  var regs = {};
+  sheet('conversions').getDataRange().getValues().slice(1).forEach(function (r) { if (r[4] === 'reg' || r[4] === 'ftd') regs[r[3]] = true; });
+  var joined = {}; // channel products: "done" means subscribed to the channel
+  sheet('joins').getDataRange().getValues().slice(1).forEach(function (r) { joined[r[2]] = true; });
+  var sent = 0, nowMs = Date.now();
+  for (var i = 1; i < rows.length && sent < REMINDERS_PER_RUN; i++) {
+    var s = rows[i];
+    if (String(s[8]) === '1') continue;
+    var p = product(s[1]);
+    if (!p || !p.bot_token) continue;
+    var hours = reminderHours(p);
+    var done = Number(s[6]) || 0;
+    if (done >= hours.length) continue;
+    var sub = s[4] || ('tg' + s[3]);
+    if (regs[sub] || joined[s[2]]) continue;
+    var started = new Date(s[0]).getTime();
+    var due = started + hours[done] * 3600000;
+    if (nowMs < due) continue;
+    if (nowMs - due > LATE_REMINDER_MS) { // missed window (old users, job was off): skip it quietly, never spam twice in a row
+      starts.getRange(i + 1, 7).setValue(done + 1);
+      continue;
+    }
+    var msg = text(p, 'bot_remind_' + (done + 1)) || text(p, 'bot_remind');
+    var r = tg(p, 'sendMessage', { chat_id: Number(s[3]), text: msg, parse_mode: 'HTML', reply_markup: keyboard(p, sub) });
+    var blocked = r && r.getResponseCode() === 403;
+    starts.getRange(i + 1, 7, 1, 3).setValues([[done + 1, now(), blocked ? 1 : '']]);
+    sent++;
+  }
+  return sent;
 }
 
 // ---------- stats ----------
@@ -329,24 +625,48 @@ function funnelRows(productKey, since) {
   var clicks = sheet('clicks').getDataRange().getValues().slice(1);
   var starts = sheet('starts').getDataRange().getValues().slice(1);
   var conv = sheet('conversions').getDataRange().getValues().slice(1);
+  var joins = sheet('joins').getDataRange().getValues().slice(1);
   var started = {}, byCid = {};
   starts.forEach(function (r) { if (r[4]) started[r[4]] = true; });
   conv.forEach(function (r) {
-    var o = byCid[r[3]] || (byCid[r[3]] = { regs: 0, deps: 0, sum: 0 });
-    if (r[4] === 'reg') o.regs++; else { o.deps++; o.sum += Number(r[5]) || 0; }
+    var o = byCid[r[3]] || (byCid[r[3]] = { product: r[1], ts: r[0], regs: 0, ftds: 0, deps: 0, sum: 0 });
+    if (r[4] === 'reg') o.regs++;
+    else { o.deps++; o.sum += Number(r[5]) || 0; if (r[4] === 'ftd') o.ftds++; }
   });
+  var subsBy = {}, orgSubs = [];
+  joins.forEach(function (r) {
+    if (!r[4]) { orgSubs.push(r); return; }
+    var o = subsBy[r[4]] || (subsBy[r[4]] = { subs: 0, unsubs: 0 });
+    o.subs++; if (r[7]) o.unsubs++;
+  });
+  var empty = function (prod, camp) { return { product: prod, campaign: camp, clicks: 0, to_bot: 0, bot_starts: 0, regs: 0, ftds: 0, deps: 0, dep_sum: 0, subs: 0, unsubs: 0 }; };
+  var add = function (a, c) { a.regs += c.regs; a.ftds += c.ftds; a.deps += c.deps; a.dep_sum += c.sum; };
+  var addSubs = function (a, c) { a.subs += c.subs; a.unsubs += c.unsubs; };
   var agg = {};
   clicks.forEach(function (r) {
     if (!r[2]) return;
     if (productKey && r[1] !== productKey) return;
     if (since && !(new Date(r[0]) >= since)) return;
     var k = r[1] + '|' + (r[9] || '-');
-    var a = agg[k] || (agg[k] = { product: r[1], campaign: r[9] || '-', clicks: 0, to_bot: 0, bot_starts: 0, regs: 0, deps: 0, dep_sum: 0 });
+    var a = agg[k] || (agg[k] = empty(r[1], r[9] || '-'));
     a.clicks++;
     if (r[12]) a.to_bot++;
     if (started[r[2]]) a.bot_starts++;
-    var c = byCid[r[2]];
-    if (c) { a.regs += c.regs; a.deps += c.deps; a.dep_sum += c.sum; }
+    if (byCid[r[2]]) add(a, byCid[r[2]]);
+    if (subsBy[r[2]]) addSubs(a, subsBy[r[2]]);
+  });
+  // people who opened the bot without an ad click (sub id tg<id>)
+  starts.forEach(function (r) {
+    if (r[4] || (productKey && r[1] !== productKey) || (since && !(new Date(r[0]) >= since))) return;
+    var a = agg[r[1] + '|organic'] || (agg[r[1] + '|organic'] = empty(r[1], 'organic'));
+    a.bot_starts++;
+    if (byCid['tg' + r[3]]) add(a, byCid['tg' + r[3]]);
+  });
+  // channel subscribers that came without an ad click
+  orgSubs.forEach(function (r) {
+    if ((productKey && r[1] !== productKey) || (since && !(new Date(r[0]) >= since))) return;
+    var a = agg[r[1] + '|organic'] || (agg[r[1] + '|organic'] = empty(r[1], 'organic'));
+    a.subs++; if (r[7]) a.unsubs++;
   });
   return Object.keys(agg).map(function (k) { return agg[k]; }).sort(function (a, b) { return b.clicks - a.clicks; });
 }
@@ -379,17 +699,33 @@ function statsText(productKey, since) {
   var rows = funnelRows(productKey, since);
   var head = '<b>MBR Bridge · ' + esc(productKey) + '</b>\n' + (since ? 'Сегодня' : 'За всё время');
   if (!rows.length) return head + '\n\nКликов пока нет. Ссылка для рекламы: /link';
-  var t = { clicks: 0, to_bot: 0, bot_starts: 0, regs: 0, deps: 0, dep_sum: 0 };
+  var t = { clicks: 0, to_bot: 0, bot_starts: 0, regs: 0, ftds: 0, deps: 0, dep_sum: 0, subs: 0, unsubs: 0 };
   rows.forEach(function (r) { for (var k in t) t[k] += r[k]; });
+  var p = product(productKey);
+  if (isChannel(p)) {
+    var outC = [head, '',
+      'Клики на лендинге: <b>' + t.clicks + '</b>',
+      'Нажали «вступить»: <b>' + t.to_bot + '</b> (' + pct(t.to_bot, t.clicks) + ')'];
+    if (joinMode(p) === 'bot') outC.push('Запустили бота: <b>' + t.bot_starts + '</b> (' + pct(t.bot_starts, t.clicks) + ')');
+    outC.push('Подписались: <b>' + t.subs + '</b> (' + pct(t.subs, t.clicks) + ' от кликов)',
+      'Отписались: <b>' + t.unsubs + '</b> · в канале осталось <b>' + (t.subs - t.unsubs) + '</b> (' + pct(t.subs - t.unsubs, t.subs) + ')',
+      '', '<b>По кампаниям</b>');
+    rows.slice(0, 10).forEach(function (r) {
+      outC.push(esc(r.campaign) + ': ' + r.clicks + ' кл · ' + r.subs + ' подп · ' + (r.subs - r.unsubs) + ' осталось');
+    });
+    if (rows.length > 10) outC.push('…и ещё ' + (rows.length - 10) + ', полный список в таблице');
+    return outC.join('\n');
+  }
   var out = [head, '',
     'Клики на лендинге: <b>' + t.clicks + '</b>',
     'Нажали кнопку: <b>' + t.to_bot + '</b> (' + pct(t.to_bot, t.clicks) + ')',
     'Запустили бота: <b>' + t.bot_starts + '</b> (' + pct(t.bot_starts, t.clicks) + ' от кликов)',
     'Реги: <b>' + t.regs + '</b> (' + pct(t.regs, t.bot_starts) + ' от старта)',
-    'Депы: <b>' + t.deps + '</b> (' + pct(t.deps, t.regs) + ' от регов) · ' + money(t.dep_sum),
+    'FTD: <b>' + t.ftds + '</b> (' + pct(t.ftds, t.regs) + ' от регов)',
+    'Депы: <b>' + t.deps + '</b> · ' + money(t.dep_sum) + (t.ftds ? ' · ' + (t.deps / t.ftds).toFixed(1) + ' депа на игрока' : ''),
     '', '<b>По кампаниям</b>'];
   rows.slice(0, 10).forEach(function (r) {
-    out.push(esc(r.campaign) + ': ' + r.clicks + ' кл · ' + r.bot_starts + ' бот · ' + r.regs + ' рег · ' + r.deps + ' деп · ' + money(r.dep_sum));
+    out.push(esc(r.campaign) + ': ' + r.clicks + ' кл · ' + r.bot_starts + ' бот · ' + r.regs + ' рег · ' + r.ftds + ' ftd · ' + money(r.dep_sum));
   });
   if (rows.length > 10) out.push('…и ещё ' + (rows.length - 10) + ', полный список в таблице');
   return out.join('\n');
@@ -401,6 +737,24 @@ function linkText(p) {
   var land = p.landing_url || '';
   var ad = land ? land + (land.indexOf('?') >= 0 ? '&' : '?') + 'utm_source=fb&utm_campaign={{campaign.name}}&utm_content={{ad.name}}&utm_term={{adset.name}}' : '';
   var pb = webAppUrl() + '?r=pb&secret=' + encodeURIComponent(cfg().postback_secret);
+  if (isChannel(p)) {
+    var modes = { link: 'личная ссылка-приглашение на каждый клик, вступление сразу',
+      request: 'личная ссылка с заявкой, бот одобряет её мгновенно' + (text(p, 'join_dm') ? ' и пишет приветствие' : ''),
+      bot: 'сначала бот, в нём кнопка на канал' };
+    return [
+      '<b>Ссылка для рекламы FB</b>',
+      ad ? '<code>' + esc(ad) + '</code>' : 'В CONFIG не указан landing_url',
+      'Макросы {{...}} FB подставит сам, кампании будут видны в /stats.',
+      '',
+      '<b>Канал</b> ' + esc(p.channel_url || p.channel_id || '—'),
+      'Режим: ' + esc(modes[joinMode(p)] || joinMode(p)),
+      'Бот должен быть админом канала с правом приглашать по ссылке.',
+      '',
+      '<b>В FB уходит</b>',
+      'подписка на канал → ' + esc(p.subscribe_event || 'Subscribe') + (joinMode(p) === 'bot' ? ', старт бота → ' + esc(p.lead_event || 'Lead') : '') + ', один раз на человека',
+      'Отписки считаются в /stats, в FB не уходят.'
+    ].join('\n');
+  }
   return [
     '<b>Ссылка для рекламы FB</b>',
     ad ? '<code>' + esc(ad) + '</code>' : 'В CONFIG не указан landing_url',
@@ -413,9 +767,14 @@ function linkText(p) {
     '<b>Постбэки для партнёрки</b>',
     'Рег:',
     '<code>' + esc(pb + '&sub_id={sub}&event=reg') + '</code>',
-    'Деп:',
+    'Деп (каждый, первый бот сам пометит как FTD):',
     '<code>' + esc(pb + '&sub_id={sub}&event=dep&amount={amount}&currency={currency}&tx={tx}') + '</code>',
-    'В фигурные скобки ставим макросы своей партнёрки.'
+    'В фигурные скобки ставим макросы своей партнёрки. tx обязателен, иначе два депа на одну сумму в один час склеятся.',
+    '',
+    '<b>В FB уходит</b>',
+    'старт бота → ' + esc(p.lead_event || 'Lead') + ', рег → ' + esc(eventNames(p, 'reg').join(' + ') || 'ничего') +
+      ', FTD → ' + esc(eventNames(p, 'ftd').join(' + ') || 'ничего') + ', повторный деп → ' + esc(eventNames(p, 'dep').join(' + ') || 'ничего'),
+    'Напоминания в боте тем, кто не зарегался: ' + (reminderHours(p).length ? reminderHours(p).join(' ч и ') + ' ч' : 'выключены')
   ].join('\n');
 }
 
@@ -432,14 +791,23 @@ function helpText(p) {
   ].join('\n');
 }
 
-/** Rewrites the "funnel" sheet. Run by a time trigger every 15 minutes (see setup). */
+/**
+ * The 15-minute job (time trigger from setup): re-sends failed Meta events, sends bot reminders,
+ * rewrites the "funnel" sheet. Each part is isolated so one failure does not stop the others.
+ */
 function refreshFunnel() {
+  [retryCapi, sendReminders, writeFunnel].forEach(function (fn) {
+    try { fn(); } catch (err) { log('error', 'job ' + fn.name + ' ' + err); }
+  });
+}
+
+function writeFunnel() {
   var sh = sheet('funnel');
   var rows = funnelRows('');
   sh.getRange(2, 1, Math.max(sh.getLastRow(), 2), SHEETS.funnel.length).clearContent();
   if (!rows.length) return;
   sh.getRange(2, 1, rows.length, SHEETS.funnel.length).setValues(rows.map(function (r) {
-    return [r.product, r.campaign, r.clicks, r.to_bot, r.bot_starts, r.clicks ? r.bot_starts / r.clicks : 0, r.regs, r.deps, r.dep_sum];
+    return [r.product, r.campaign, r.clicks, r.to_bot, r.bot_starts, r.clicks ? r.bot_starts / r.clicks : 0, r.regs, r.deps, r.dep_sum, r.ftds, r.subs, r.unsubs];
   }));
 }
 
@@ -459,7 +827,7 @@ function setWebhooks() {
   Object.keys(cfg().products).forEach(function (key) {
     var p = product(key);
     var url = base + '?r=tg&p=' + encodeURIComponent(key) + (p.webhook_secret ? '&s=' + encodeURIComponent(p.webhook_secret) : '');
-    var r = tg(p, 'setWebhook', { url: url, allowed_updates: ['message'], drop_pending_updates: true });
+    var r = tg(p, 'setWebhook', { url: url, allowed_updates: ['message', 'chat_member', 'chat_join_request'], drop_pending_updates: true });
     tg(p, 'setMyCommands', { commands: [{ command: 'start', description: 'Get the bonus' }] });
     cfg().admin_ids.forEach(function (id) { // admins see their own menu
       tg(p, 'setMyCommands', { scope: { type: 'chat', chat_id: Number(id) }, commands: [
