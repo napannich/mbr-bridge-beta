@@ -79,6 +79,7 @@ function createEnv(opts) {
     },
     Utilities: {
       DigestAlgorithm: { SHA_256: 'sha256' }, Charset: { UTF_8: 'utf8' },
+      formatDate: (d, tz, f) => d.toISOString().replace(/[-:T]/g, '').slice(0, 10),
       computeDigest: (alg, s) => Array.from(crypto.createHash('sha256').update(s, 'utf8').digest()).map(b => (b > 127 ? b - 256 : b))
     },
     ScriptApp: {
