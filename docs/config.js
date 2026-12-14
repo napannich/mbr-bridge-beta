@@ -23,5 +23,9 @@ window.MBR_CONFIG = {
       }
     }
     // xbet_in: { bot: "...", pixel_id: "...", texts: { title: "...", accent: "#..." } }
+    // Channel mode: the page looks like the channel's Telegram preview, the button is a personal invite link.
+    // join: "link" (straight in) | "request" (join request, bot approves at once) | "bot" (bot first, then the channel)
+    // et_tips: { mode: "channel", join: "link", bot: "brand_bot", pixel_id: "...", channel_url: "https://t.me/et_tips",
+    //   texts: { title: "Ethiopia Tips", members: "48 210 subscribers", text: "Daily tips...", handle: "t.me/et_tips", logo: "et_tips.jpg", lang: "en" } }
   }
 };
