@@ -18,7 +18,7 @@ window.MBR_CONFIG = {
         steps: ["Open the bot", "Tap Start", "Get the bonus"],
         fine: "18+ Play responsibly",
         accent: "#FFE600",
-        logo: "",
+        logo: "logo.png",
         lang: "en"
       }
     }
