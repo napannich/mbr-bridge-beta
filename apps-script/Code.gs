@@ -37,6 +37,14 @@ function cfg() {
   _cfg.graph_version = _cfg.graph_version || 'v21.0';
   _cfg.admin_ids = (_cfg.admin_ids || []).map(String);
   _cfg.products = _cfg.products || {};
+  // secrets can live in their own Script Properties so nobody has to edit the JSON:
+  // TOKEN_<product> = bot token, CAPI_<product> = Meta CAPI token
+  var props = PropertiesService.getScriptProperties();
+  Object.keys(_cfg.products).forEach(function (k) {
+    var p = _cfg.products[k];
+    p.bot_token = p.bot_token || props.getProperty('TOKEN_' + k) || '';
+    p.capi_token = p.capi_token || props.getProperty('CAPI_' + k) || '';
+  });
   return _cfg;
 }
 
