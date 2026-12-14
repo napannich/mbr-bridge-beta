@@ -1,60 +1,104 @@
-# MBR Bridge · beta без сервера
+<p align="center"><img src="docs/banner.jpg" alt="MBR Bridge" width="640"></p>
 
-Трекинг для FB-трафика, который ведём в Telegram-бота. Работает бесплатно и без своего сервера:
+<h1 align="center">MBR Bridge</h1>
+<p align="center"><b>Трекинг FB рекламы, которая ведёт в Telegram бота.</b><br>Клик → бот → рег → деп, и всё это возвращается в Facebook как события. Без сервера, без Кейтаро, бесплатно.</p>
 
-- **лендинг** лежит на GitHub Pages (папка `docs/`);
-- **бэкенд** работает в Google Apps Script (папка `apps-script/`): принимает клики, сообщения бота и постбэки, шлёт события в FB;
-- **база** живёт в Google Sheets: листы `clicks`, `starts`, `conversions`, `funnel`, `log`.
+<p align="center">
+  <a href="https://napannich.github.io/mbr-bridge-beta/?p=demo">Лендинг (демо)</a> ·
+  <a href="https://t.me/mbr_bridge_bot">Бот @mbr_bridge_bot</a> ·
+  <a href="#новый-бренд-за-15-минут">Новый бренд за 15 минут</a>
+</p>
 
+---
+
+## Зачем
+
+Когда FB реклама ведёт в Telegram, пиксель теряет человека на входе в бота. FB не знает, кто зарегался и кто задепал, и оптимизируется на клики. MBR Bridge склеивает клик с человеком в боте и отдаёт в FB реги и депы с суммой. Алгоритм учится на тех, кто платит.
+
+## Как это работает
+
+```mermaid
+flowchart LR
+    A[FB реклама] -->|fbclid, utm| B[Лендинг<br/>GitHub Pages]
+    B -->|клик: fbc, fbp, IP, браузер| S[(Google Sheets)]
+    B -->|t.me/bot?start=id клика| C[Telegram бот]
+    C -->|кнопка оффера<br/>sub = id клика| D[Партнёрка / казино]
+    C -->|Lead| F[FB Conversions API]
+    D -->|постбэк reg / dep| G[Apps Script]
+    G --> S
+    G -->|CompleteRegistration<br/>Purchase + сумма| F
 ```
-FB объявление → лендинг (GitHub Pages, пиксель) ──клик──▶ Apps Script ─▶ Sheets
-      │ кнопка                                                │
-      ▼                                                       ├─ Lead → FB CAPI
-t.me/<бот>?start=<id клика> ──webhook──▶ Apps Script ─────────┘
-      │ кнопка «Get my bonus», в ссылке sub = id клика
-      ▼
-оффер (1xBet и т.д.) ──постбэк reg/dep──▶ Apps Script → CompleteRegistration / Purchase → FB CAPI
-```
 
-## Запуск за 20 минут
+1. Человек жмёт рекламу и попадает на лендинг. Мы сохраняем клик: fbclid, cookie пикселя, IP, браузер, кампанию.
+2. Жмёт «Open in Telegram». Бот получает id клика и отвечает баннером с кнопкой оффера, в ссылке его сабка. В FB уходит Lead.
+3. Регается и депает у партнёра. Партнёрка шлёт постбэк, в FB уходят CompleteRegistration и Purchase с суммой.
 
-**1. Таблица и скрипт**
-1. Создать Google Sheet «MBR Bridge beta».
-2. Extensions → Apps Script. Вставить `apps-script/Code.gs`. В Project Settings включить показ `appsscript.json` и вставить наш.
-3. Project Settings → Script properties → добавить `CONFIG` (пример ниже). Токены живут только здесь.
-4. Выполнить функцию `setup`: создаст листы и обновление воронки раз в 15 минут. Google попросит доступ к таблице и внешним запросам, это нормально.
-5. Deploy → New deployment → Web app. Execute as: Me, Who has access: Anyone. Скопировать URL `.../exec`.
-6. Выполнить `setWebhooks`, затем `checkWebhooks`: у бота должен стоять вебхук без ошибок.
+## Что умеет
 
-**2. Лендинг**
-1. В `docs/config.js` вписать URL скрипта в `backend`, бота и пиксель продукта.
-2. Залить репозиторий на GitHub, Settings → Pages → Deploy from branch → `main` / `/docs`. Лучше привязать свой домен.
-3. Ссылка для рекламы: `https://<pages-домен>/?p=<продукт>&utm_campaign={{campaign.name}}&utm_content={{ad.name}}`.
+| | |
+|---|---|
+| **Склейка** | fbc, fbp, IP, браузер и хеш Telegram id в каждом событии, чтобы FB узнавал человека |
+| **Первый клик** | если человек пришёл с двух реклам, засчитывается первая |
+| **Без дублей** | повторный постбэк и повторное сообщение от Telegram не считаются дважды |
+| **Мультибренд** | у каждого бренда свой бот, пиксель, оффер, тексты, цвет и лого |
+| **Статистика в боте** | `/stats`, `/today`, `/link`, `/help` только для админов |
+| **Дашборд** | Google таблица: сводка, конверсии по шагам, таблица по кампаниям, график |
+| **Безопасность** | токены лежат отдельно от конфига, постбэки и вебхук закрыты секретами |
 
-**3. Постбэки в партнёрке**
+## Из чего собрано
+
+- `docs/` лендинг на GitHub Pages: `index.html`, `config.js` с брендами, баннер и лого
+- `apps-script/` бэкенд на Google Apps Script: принимает клики, сообщения бота и постбэки, шлёт события в FB
+- Google Sheets база: `Dashboard`, `Как пользоваться`, `clicks`, `starts`, `conversions`, `funnel`, `log`
+- `test/` эмулятор Google и проверки: 17 сценариев бэкенда и 8 проверок лендинга в браузере телефона
+
+## Новый бренд за 15 минут
+
+1. **BotFather** → `/newbot`: имя, ава, описание.
+2. **Apps Script → Настройки проекта → CONFIG**: добавить блок бренда в `products` (пример ниже).
+3. Там же два свойства: `TOKEN_<бренд>` = токен бота, `CAPI_<бренд>` = токен Conversions API из Events Manager.
+4. **GitHub → `docs/config.js`**: блок бренда для лендинга (бот, пиксель, тексты, цвет, лого, язык).
+5. **Apps Script** → запустить `setWebhooks`, потом `checkWebhooks`.
+6. **В боте `/link`**: ссылку ставим в рекламу, постбэки отдаём в партнёрку. Бренд в работе.
+
+## Команды в боте
+
+| Команда | Что показывает |
+|---|---|
+| `/stats` | воронка за всё время: клики, кнопка, старт бота, реги, депы, сумма и конверсии по шагам |
+| `/today` | то же за сегодня |
+| `/link` | готовая ссылка для FB с макросами кампании и постбэки для партнёрки |
+| `/help` | список команд |
+
+Обычные пользователи этих команд не видят: бот на них молчит.
+
+## Постбэки в партнёрке
+
 ```
 <URL скрипта>?r=pb&secret=<postback_secret>&sub_id={сабка}&event=reg
 <URL скрипта>?r=pb&secret=<postback_secret>&sub_id={сабка}&event=dep&amount={сумма}&currency={валюта}&tx={id транзакции}
 ```
+
+Готовые ссылки с нужным URL и секретом бот присылает по `/link`.
 
 ## CONFIG (Script properties)
 
 ```json
 {
   "postback_secret": "длинная-случайная-строка",
-  "admin_ids": ["ваш telegram id"],
+  "admin_ids": ["telegram id админов"],
+  "web_app_url": "https://script.google.com/macros/s/.../exec",
   "graph_version": "v21.0",
   "products": {
     "demo": {
       "bot_username": "mbr_bridge_bot",
-      "bot_token": "ТОКЕН ИЗ BOTFATHER",
       "webhook_secret": "другая-случайная-строка",
       "pixel_id": "",
-      "capi_token": "",
       "test_event_code": "",
       "offer_url": "https://partner.example/click?sub1={click_id}",
-      "landing_url": "https://<pages-домен>/?p=demo",
+      "landing_url": "https://napannich.github.io/mbr-bridge-beta/?p=demo",
       "texts": {
+        "bot_photo": "https://napannich.github.io/mbr-bridge-beta/banner.jpg",
         "bot_welcome": "<b>Your welcome bonus is ready</b>\n\nTap the button below, sign up and make your first deposit to activate it.",
         "bot_button": "Get my bonus",
         "bot_remind": "Your bonus is still waiting for you, tap the button to claim it."
@@ -64,17 +108,28 @@ t.me/<бот>?start=<id клика> ──webhook──▶ Apps Script ───
 }
 ```
 
-Новый продукт: новый бот в BotFather, блок в `products` в CONFIG, блок в `docs/config.js`, `setWebhooks`. Перевыкладывать скрипт не нужно.
+Токены в JSON не пишем: `TOKEN_<бренд>` и `CAPI_<бренд>` отдельными свойствами.
+
+## Запуск с нуля
+
+1. Создать Google Sheet, открыть Extensions → Apps Script, вставить `apps-script/Code.gs`.
+2. В настройках проекта добавить `CONFIG` и `TOKEN_<бренд>`.
+3. Запустить `setup`: создаст листы и обновление воронки раз в 15 минут.
+4. Deploy → New deployment → Web app. Execute as: Me, Who has access: Anyone. URL `.../exec` вписать в `web_app_url` и в `docs/config.js`.
+5. Запустить `setWebhooks`, потом `checkWebhooks`.
+6. GitHub → Settings → Pages → `main` / `/docs`.
+
+После правки кода: Deploy → Manage deployments → Edit → New version. URL остаётся тем же.
 
 ## Тесты
 
 ```bash
-node test/run.js                 # бэкенд в эмуляторе Google: 14 сценариев
+node test/run.js                 # бэкенд в эмуляторе Google: 17 сценариев
 node test/landing.test.js        # лендинг в браузере телефона: 8 проверок
 ```
 
 ## Лимиты беты
 
-Google Apps Script бесплатно даёт около 20 тысяч исходящих запросов в день и порядка 30 одновременных вызовов. Для беты на одной группе объявлений хватает с запасом. Когда цифры пойдут, переезжаем на сервер (папка `server/` в основном проекте MBR Bridge), логика та же.
+Google Apps Script бесплатно даёт около 20 тысяч исходящих запросов в день и порядка 30 одновременных вызовов. Бот отвечает за 2–4 секунды. Для теста на нескольких группах объявлений хватает с запасом. Когда пойдёт объём, переезжаем на свой сервер за $5–10 в месяц, логика та же.
 
-Кто открыл бота и не нажал Start, не учитывается. IP в Apps Script не виден, поэтому лендинг узнаёт его сам через ipify (можно выключить в `config.js`).
+Кто открыл бота и не нажал Start, не учитывается. IP в Apps Script не виден, поэтому лендинг узнаёт его сам через ipify (выключается в `config.js`).
