@@ -23,7 +23,8 @@ var ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 var DEFAULT_TEXTS = {
   bot_welcome: '<b>Your welcome bonus is ready</b>\n\nTap the button below, sign up and make your first deposit to activate it.',
   bot_button: 'Get my bonus',
-  bot_remind: 'Your bonus is still waiting for you, tap the button to claim it.'
+  bot_remind: 'Your bonus is still waiting for you, tap the button to claim it.',
+  bot_photo: '' // optional banner image URL shown with the welcome message
 };
 
 // ---------- config ----------
@@ -171,13 +172,18 @@ function doGet(e) {
 
 function doPost(e) {
   var q = (e && e.parameter) || {};
-  try {
-    if (q.r === 'tg') {
+  if (q.r === 'tg') {
+    // Telegram must get a plain 200. ContentService answers with a 302 redirect, Telegram counts it as an error,
+    // re-sends the same update and holds every later message in a queue. HtmlService answers 200 directly.
+    try {
       var p = product(q.p);
-      if (!p || (p.webhook_secret && q.s !== p.webhook_secret)) return json({ ok: false });
-      handleUpdate(p, JSON.parse(e.postData.contents));
-      return json({ ok: true });
+      if (p && (!p.webhook_secret || q.s === p.webhook_secret)) handleUpdate(p, JSON.parse(e.postData.contents));
+    } catch (err) {
+      log('error', 'tg ' + q.p + ' ' + err);
     }
+    return HtmlService.createHtmlOutput('ok');
+  }
+  try {
     if (q.r === 'pb') {
       var body = {};
       try { body = JSON.parse(e.postData.contents); } catch (x) { body = {}; }
@@ -187,7 +193,7 @@ function doPost(e) {
     return json({ ok: false });
   } catch (err) {
     log('error', 'doPost ' + q.r + ' ' + err);
-    return json({ ok: true }); // never make Telegram retry because of our own error
+    return json({ ok: false });
   }
 }
 
@@ -233,8 +239,10 @@ function handleUpdate(p, upd) {
   var t = String(msg.text || '').trim();
   if (!chatId || !tgId) return;
 
-  if (t.indexOf('/stats') === 0) {
-    if (cfg().admin_ids.indexOf(String(tgId)) >= 0) tg(p, 'sendMessage', { chat_id: chatId, text: statsText(p.key), parse_mode: 'HTML' });
+  var cmd = t.charAt(0) === '/' ? t.split(/[\s@]/)[0].toLowerCase() : '';
+  if (ADMIN_COMMANDS[cmd]) {
+    // admin commands are silent for everyone else
+    if (isAdmin(tgId)) tg(p, 'sendMessage', { chat_id: chatId, text: ADMIN_COMMANDS[cmd](p), parse_mode: 'HTML', disable_web_page_preview: true });
     return;
   }
 
@@ -262,7 +270,7 @@ function handleUpdate(p, upd) {
   });
 
   var subId = res.cid || ('tg' + tgId);
-  tg(p, 'sendMessage', { chat_id: chatId, text: text(p, 'bot_welcome'), parse_mode: 'HTML', reply_markup: keyboard(p, subId) });
+  sendWelcome(p, chatId, subId);
 
   if (res.cid && !res.leadDone) {
     var click = getClick(res.cid);
@@ -273,6 +281,15 @@ function handleUpdate(p, upd) {
       starts.getRange(res.row, 6).setValue('no_click');
     }
   }
+}
+
+function sendWelcome(p, chatId, subId) {
+  var photo = text(p, 'bot_photo');
+  if (photo) {
+    var r = tg(p, 'sendPhoto', { chat_id: chatId, photo: photo, caption: text(p, 'bot_welcome'), parse_mode: 'HTML', reply_markup: keyboard(p, subId) });
+    if (r && r.getResponseCode() === 200) return;
+  }
+  tg(p, 'sendMessage', { chat_id: chatId, text: text(p, 'bot_welcome'), parse_mode: 'HTML', reply_markup: keyboard(p, subId) });
 }
 
 // ---------- partner postback ----------
@@ -308,7 +325,7 @@ function postback(q) {
 
 // ---------- stats ----------
 
-function funnelRows(productKey) {
+function funnelRows(productKey, since) {
   var clicks = sheet('clicks').getDataRange().getValues().slice(1);
   var starts = sheet('starts').getDataRange().getValues().slice(1);
   var conv = sheet('conversions').getDataRange().getValues().slice(1);
@@ -320,7 +337,9 @@ function funnelRows(productKey) {
   });
   var agg = {};
   clicks.forEach(function (r) {
+    if (!r[2]) return;
     if (productKey && r[1] !== productKey) return;
+    if (since && !(new Date(r[0]) >= since)) return;
     var k = r[1] + '|' + (r[9] || '-');
     var a = agg[k] || (agg[k] = { product: r[1], campaign: r[9] || '-', clicks: 0, to_bot: 0, bot_starts: 0, regs: 0, deps: 0, dep_sum: 0 });
     a.clicks++;
@@ -337,15 +356,80 @@ function statsApi(q) {
   return { ok: true, rows: funnelRows(q.p || '') };
 }
 
-function statsText(productKey) {
-  var rows = funnelRows(productKey);
-  if (!rows.length) return 'No clicks yet';
-  var out = ['<b>Funnel · ' + productKey + '</b>', ''];
-  rows.slice(0, 20).forEach(function (r) {
-    var rate = r.clicks ? Math.round(100 * r.bot_starts / r.clicks) : 0;
-    out.push('<b>' + String(r.campaign).replace(/</g, '&lt;') + '</b>\nclicks ' + r.clicks + ' · bot ' + r.bot_starts + ' (' + rate + '%) · reg ' + r.regs + ' · dep ' + r.deps + ' · $' + Math.round(r.dep_sum));
+// ---------- admin commands in the bot ----------
+
+var ADMIN_COMMANDS = {
+  '/stats': function (p) { return statsText(p.key, null); },
+  '/today': function (p) { return statsText(p.key, startOfToday()); },
+  '/link': function (p) { return linkText(p); },
+  '/help': function (p) { return helpText(p); }
+};
+
+function isAdmin(tgId) { return cfg().admin_ids.indexOf(String(tgId)) >= 0; }
+
+function startOfToday() { var d = new Date(); d.setHours(0, 0, 0, 0); return d; }
+
+function esc(v) { return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+function pct(a, b) { return b ? Math.round(100 * a / b) + '%' : '0%'; }
+
+function money(n) { return '$' + Math.round(n).toLocaleString('en-US'); }
+
+function statsText(productKey, since) {
+  var rows = funnelRows(productKey, since);
+  var head = '<b>MBR Bridge · ' + esc(productKey) + '</b>\n' + (since ? 'Сегодня' : 'За всё время');
+  if (!rows.length) return head + '\n\nКликов пока нет. Ссылка для рекламы: /link';
+  var t = { clicks: 0, to_bot: 0, bot_starts: 0, regs: 0, deps: 0, dep_sum: 0 };
+  rows.forEach(function (r) { for (var k in t) t[k] += r[k]; });
+  var out = [head, '',
+    'Клики на лендинге: <b>' + t.clicks + '</b>',
+    'Нажали кнопку: <b>' + t.to_bot + '</b> (' + pct(t.to_bot, t.clicks) + ')',
+    'Запустили бота: <b>' + t.bot_starts + '</b> (' + pct(t.bot_starts, t.clicks) + ' от кликов)',
+    'Реги: <b>' + t.regs + '</b> (' + pct(t.regs, t.bot_starts) + ' от старта)',
+    'Депы: <b>' + t.deps + '</b> (' + pct(t.deps, t.regs) + ' от регов) · ' + money(t.dep_sum),
+    '', '<b>По кампаниям</b>'];
+  rows.slice(0, 10).forEach(function (r) {
+    out.push(esc(r.campaign) + ': ' + r.clicks + ' кл · ' + r.bot_starts + ' бот · ' + r.regs + ' рег · ' + r.deps + ' деп · ' + money(r.dep_sum));
   });
+  if (rows.length > 10) out.push('…и ещё ' + (rows.length - 10) + ', полный список в таблице');
   return out.join('\n');
+}
+
+function webAppUrl() { return cfg().web_app_url || ScriptApp.getService().getUrl(); }
+
+function linkText(p) {
+  var land = p.landing_url || '';
+  var ad = land ? land + (land.indexOf('?') >= 0 ? '&' : '?') + 'utm_source=fb&utm_campaign={{campaign.name}}&utm_content={{ad.name}}&utm_term={{adset.name}}' : '';
+  var pb = webAppUrl() + '?r=pb&secret=' + encodeURIComponent(cfg().postback_secret);
+  return [
+    '<b>Ссылка для рекламы FB</b>',
+    ad ? '<code>' + esc(ad) + '</code>' : 'В CONFIG не указан landing_url',
+    'Макросы {{...}} FB подставит сам, кампании будут видны в /stats.',
+    '',
+    '<b>Оффер</b>',
+    '<code>' + esc(p.offer_url) + '</code>',
+    'Вместо {click_id} бот подставляет сабку пользователя.',
+    '',
+    '<b>Постбэки для партнёрки</b>',
+    'Рег:',
+    '<code>' + esc(pb + '&sub_id={sub}&event=reg') + '</code>',
+    'Деп:',
+    '<code>' + esc(pb + '&sub_id={sub}&event=dep&amount={amount}&currency={currency}&tx={tx}') + '</code>',
+    'В фигурные скобки ставим макросы своей партнёрки.'
+  ].join('\n');
+}
+
+function helpText(p) {
+  return [
+    '<b>MBR Bridge · ' + esc(p.key) + '</b>',
+    '',
+    '/stats  воронка за всё время',
+    '/today  воронка за сегодня',
+    '/link  ссылка для рекламы и постбэки',
+    '/help  эта подсказка',
+    '',
+    'Все данные в Google таблице, вкладка Dashboard.'
+  ].join('\n');
 }
 
 /** Rewrites the "funnel" sheet. Run by a time trigger every 15 minutes (see setup). */
@@ -377,6 +461,11 @@ function setWebhooks() {
     var url = base + '?r=tg&p=' + encodeURIComponent(key) + (p.webhook_secret ? '&s=' + encodeURIComponent(p.webhook_secret) : '');
     var r = tg(p, 'setWebhook', { url: url, allowed_updates: ['message'], drop_pending_updates: true });
     tg(p, 'setMyCommands', { commands: [{ command: 'start', description: 'Get the bonus' }] });
+    cfg().admin_ids.forEach(function (id) { // admins see their own menu
+      tg(p, 'setMyCommands', { scope: { type: 'chat', chat_id: Number(id) }, commands: [
+        { command: 'stats', description: 'Воронка за всё время' }, { command: 'today', description: 'Воронка за сегодня' },
+        { command: 'link', description: 'Ссылка для рекламы и постбэки' }, { command: 'help', description: 'Команды' }] });
+    });
     Logger.log(key + ': ' + (r ? r.getContentText() : 'no token'));
   });
 }
