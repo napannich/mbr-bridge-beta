@@ -7,7 +7,7 @@ const config = {
   products: {
     xbet_in: { bot_username: 'xbet_bot', bot_token: 'TX', pixel_id: '111', capi_token: 'CX', webhook_secret: 'hx',
       offer_url: 'https://x.example/?sub1={click_id}', landing_url: 'https://go.example/?p=xbet_in', texts: { bot_button: 'Play X' } },
-    diwa_in: { bot_username: 'diwa_bot', bot_token: 'TD', pixel_id: '222', capi_token: 'CD', webhook_secret: 'hd',
+    diwa_in: { bot_username: 'diwa_bot', pixel_id: '222', webhook_secret: 'hd',
       offer_url: 'https://d.example/?s={click_id}', texts: { bot_button: 'Download' } }
   }
 };
@@ -16,6 +16,7 @@ const metaEvents = [];
 const tgSent = [];
 const env = createEnv({
   config,
+  props: { TOKEN_diwa_in: 'TD', CAPI_diwa_in: 'CD' },
   fetchHandler(rec) {
     if (rec.url.includes('graph.facebook.com')) {
       const e = rec.body.data[0];
@@ -23,7 +24,11 @@ const env = createEnv({
       metaEvents.push({ url: rec.url, ...e });
       return { code: 200, body: { events_received: 1 } };
     }
-    if (rec.url.includes('api.telegram.org')) { tgSent.push(rec); return { code: 200, body: { ok: true } }; }
+    if (rec.url.includes('api.telegram.org')) {
+      tgSent.push(rec);
+      if (rec.url.endsWith('/sendPhoto') && String(rec.body.photo).includes('broken')) return { code: 400, body: { ok: false } };
+      return { code: 200, body: { ok: true } };
+    }
   }
 });
 
@@ -110,7 +115,8 @@ check('11 two products: own bot, pixel, offer; click id from one product does no
 });
 check('12 admin /stats in the bot and stats API', () => {
   tgMsg('xbet_in', 'hx', 42, '/stats');
-  assert.ok(lastTg('TX').body.text.includes('Funnel · xbet_in'));
+  assert.ok(lastTg('TX').body.text.includes('MBR Bridge · xbet_in'));
+  assert.ok(lastTg('TX').body.text.includes('Депы: <b>'));
   const n = tgSent.length; tgMsg('xbet_in', 'hx', 7, '/stats'); assert.strictEqual(tgSent.length, n);
   const s = env.get({ r: 'stats', secret: 'pb', p: 'xbet_in' }).rows;
   const r = s.find(x => x.campaign === 'c_AAAAAAAA0001');
@@ -123,6 +129,34 @@ check('13 funnel sheet refresh + setup + setWebhooks', () => {
   const hooks = env.fetches.filter(f => f.url.endsWith('/setWebhook'));
   assert.strictEqual(hooks.length, 2);
   assert.strictEqual(hooks[0].body.url, 'https://script.google.com/macros/s/TEST/exec?r=tg&p=xbet_in&s=hx');
+});
+check('15 admin /today /link /help, silent for users', () => {
+  tgMsg('xbet_in', 'hx', 42, '/today');
+  assert.ok(lastTg('TX').body.text.includes('Сегодня'));
+  tgMsg('xbet_in', 'hx', 42, '/link');
+  const l = lastTg('TX').body.text;
+  assert.ok(l.includes('https://go.example/?p=xbet_in&amp;utm_source=fb&amp;utm_campaign={{campaign.name}}'));
+  assert.ok(l.includes('r=pb&amp;secret=pb&amp;sub_id={sub}&amp;event=dep'));
+  tgMsg('xbet_in', 'hx', 42, '/help@xbet_bot');
+  assert.ok(lastTg('TX').body.text.includes('/today'));
+  const n = tgSent.length; tgMsg('xbet_in', 'hx', 7, '/link'); assert.strictEqual(tgSent.length, n);
+});
+check('16 welcome banner, falls back to text if the image fails', () => {
+  config.products.xbet_in.texts.bot_photo = 'https://img.example/banner.jpg'; env.ctx._cfg = null;
+  tgMsg('xbet_in', 'hx', 3001, '/start AAAAAAAA0001');
+  const ph = tgSent.filter(x => x.url.endsWith('/sendPhoto')).slice(-1)[0];
+  assert.strictEqual(ph.body.photo, 'https://img.example/banner.jpg');
+  assert.ok(ph.body.reply_markup.inline_keyboard[0][0].url.includes('AAAAAAAA0001'));
+  config.products.xbet_in.texts.bot_photo = 'https://img.example/broken.jpg'; env.ctx._cfg = null;
+  const before = tgSent.length;
+  tgMsg('xbet_in', 'hx', 3002, '/start AAAAAAAA0001');
+  const after = tgSent.slice(before).map(x => x.url.split('/').pop());
+  assert.deepStrictEqual(after.filter(x => x !== 'getWebhookInfo'), ['sendPhoto', 'sendMessage']);
+  delete config.products.xbet_in.texts.bot_photo; env.ctx._cfg = null;
+});
+check('17 admins get their own command menu', () => {
+  const m = env.fetches.filter(f => f.url.endsWith('/setMyCommands') && f.body.scope);
+  assert.ok(m.length >= 1 && m[0].body.scope.chat_id === 42 && m[0].body.commands.some(c => c.command === 'link'));
 });
 check('14 bad input never crashes', () => {
   assert.strictEqual(env.get({ r: 'click', p: 'nope', cid: 'AAAAAAAA0009' }).ok, false);

@@ -45,7 +45,8 @@ function makeSheet(name) {
   return sh;
 }
 
-function createEnv({ config, fetchHandler }) {
+function createEnv(opts) {
+  const { config, fetchHandler } = opts;
   const sheets = {};
   const cache = {};
   const fetches = [];
@@ -54,7 +55,7 @@ function createEnv({ config, fetchHandler }) {
     console,
     Logger: { log: (...a) => ctx.__logs.push(a.join(' ')) },
     __logs: [],
-    PropertiesService: { getScriptProperties: () => ({ getProperty: k => (k === 'CONFIG' ? JSON.stringify(config) : null) }) },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: k => (k === 'CONFIG' ? JSON.stringify(config) : ((opts.props || {})[k] || null)) }) },
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ({
         getSheetByName: n => sheets[n] || null,
@@ -71,6 +72,7 @@ function createEnv({ config, fetchHandler }) {
     },
     CacheService: { getScriptCache: () => ({ get: k => cache[k] || null, put: (k, v) => { cache[k] = v; } }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
+    HtmlService: { createHtmlOutput: h => ({ html: h, json: () => ({ ok: true, status: 200, html: h }) }) },
     ContentService: {
       MimeType: { JSON: 'json' },
       createTextOutput: s => ({ _s: s, setMimeType() { return this; }, json() { return JSON.parse(this._s); } })
