@@ -4,9 +4,14 @@ const { chromium, devices } = require('playwright');
 const hits = [];
 const root = path.join(__dirname, '..', 'docs');
 const srv = http.createServer((req, res) => {
-  if (req.url.startsWith('/exec')) { hits.push(new URL(req.url, 'http://x').searchParams); res.writeHead(200, {'content-type': 'application/json'}); return res.end('{"ok":true}'); }
+  if (req.url.startsWith('/exec')) {
+    const q = new URL(req.url, 'http://x').searchParams; hits.push(q);
+    res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+    return res.end(q.get('r') === 'join' ? JSON.stringify({ ok: true, link: 'https://t.me/+TESTLINK_' + q.get('cid') }) : '{"ok":true}');
+  }
   let f = req.url.split('?')[0]; if (f === '/') f = '/index.html';
-  if (f === '/config.js') { const c = fs.readFileSync(path.join(root, 'config.js'), 'utf8').replace(/https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec/, 'http://localhost:8799/exec').replace('ip_lookup: true', 'ip_lookup: false'); res.writeHead(200, {'content-type': 'text/javascript'}); return res.end(c); }
+  if (f === '/config.js') { const c = fs.readFileSync(path.join(root, 'config.js'), 'utf8').replace(/https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec/, 'http://localhost:8799/exec').replace('ip_lookup: true', 'ip_lookup: false')
+    .replace('products: {', "products: { chan: { mode: 'channel', join: 'link', channel_url: 'https://t.me/et_tips', texts: { title: 'Ethiopia Tips', members: '48 210 subscribers', text: 'Daily tips', handle: 't.me/et_tips', logo: 'logo.png' } },"); res.writeHead(200, {'content-type': 'text/javascript'}); return res.end(c); }
   const p = path.join(root, f); if (!fs.existsSync(p)) { res.writeHead(404); return res.end(); }
   res.writeHead(200, {'content-type': 'text/html'}); res.end(fs.readFileSync(p));
 }).listen(8799, async () => {
@@ -28,6 +33,22 @@ const srv = http.createServer((req, res) => {
     ['bot deep link carries click id', /^https:\/\/t\.me\/mbr_bridge_bot\?start=[A-Za-z0-9_-]{16}$/.test(href) && href.endsWith(first.get('cid'))],
     ['button sends go=1 with same click id', !!second && second.get('go') === '1' && second.get('cid') === first.get('cid')],
     ['redirect to telegram after click', nav === href],
+    ['channel mode: Telegram-style preview with members', await (async () => {
+      hits.length = 0; nav = '';
+      await pg.goto('http://localhost:8799/?p=chan&fbclid=FBCH1&utm_campaign=ch_test'); await pg.waitForTimeout(1300);
+      if (process.argv[3]) await pg.screenshot({ path: process.argv[3] });
+      return (await pg.getAttribute('body', 'class')) === 'ch' && (await pg.textContent('#members')) === '48 210 subscribers' && (await pg.textContent('#btntext')) === 'Join Channel';
+    })()],
+    ['channel mode: personal invite link from the backend on the button', await (async () => {
+      const j = hits.find(h => h.get('r') === 'join');
+      const href = await pg.getAttribute('#go', 'href');
+      return !!j && j.get('fbclid') === 'FBCH1' && href === 'https://t.me/+TESTLINK_' + j.get('cid');
+    })()],
+    ['channel mode: tap goes to the personal link and marks the click', await (async () => {
+      await pg.click('#go'); await pg.waitForTimeout(700);
+      const g = hits.find(h => h.get('go') === '1');
+      return nav.startsWith('https://t.me/+TESTLINK_') && !!g && g.get('r') === 'click';
+    })()],
     ['unknown product shows safe message', await (async () => { await pg.goto('http://localhost:8799/?p=nope'); return (await pg.textContent('body')).includes('not available'); })()]
   ];
   ok.forEach(([n, v]) => console.log(v ? 'OK  ' : 'FAIL', '|', n));
