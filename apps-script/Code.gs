@@ -304,6 +304,14 @@ function saveClick(q, inviteLink) {
   var cache = CacheService.getScriptCache();
   var props = PropertiesService.getScriptProperties();
   var mark = 'clk_' + q.cid, bkey = BUF + q.cid;
+  // the page's first call is a brand new click id: one property of its own, no lock, so visitors never queue here
+  if (q.go !== '1' && !cache.get(mark) && !props.getProperty(bkey)) {
+    try {
+      props.setProperty(bkey, JSON.stringify(clickRow(p, q, inviteLink)));
+      cache.put(mark, '1', 21600);
+      return { ok: true };
+    } catch (e) { /* buffer full: the locked path below writes it to the sheet */ }
+  }
   return withLock(function () {
     var buf = props.getProperty(bkey);
     if (buf) {
@@ -964,7 +972,7 @@ function checkText(list) {
         var me = botId(p);
         var mem = me ? tgResult(tg(p, 'getChatMember', { chat_id: p.channel_id, user_id: me })) : null;
         if (!mem || (mem.status !== 'administrator' && mem.status !== 'creator')) bad('бот не админ канала: добавить в админы');
-        else if (mem.status === 'administrator' && !mem.can_invite_users) bad('у бота нет права «Пригласительные ссылки»');
+        else if (mem.status === 'administrator' && !mem.can_invite_users) bad('у бота нет права «Добавление подписчиков» (Add Subscribers)');
         else lines.push('✅ бот админ и может приглашать');
       }
     }
@@ -1055,7 +1063,7 @@ function linkText(p) {
       '',
       '<b>Канал</b> ' + esc(p.channel_url || p.channel_id || '—'),
       'Режим: ' + esc(modes[joinMode(p)] || joinMode(p)),
-      'Бот должен быть админом канала с правом приглашать по ссылке.',
+      'Бот должен быть админом канала с правом «Добавление подписчиков» (Add Subscribers).',
       '',
       '<b>В FB уходит</b>',
       'подписка на канал → ' + esc(p.subscribe_event || 'Subscribe') + (joinMode(p) === 'bot' ? ', старт бота → ' + esc(p.lead_event || 'Lead') : '') + ', один раз на человека',
@@ -1119,7 +1127,8 @@ function writeFunnel() {
   writeDaily();
 }
 
-function kindOf(key) { var p = product(key); return isChannel(p) ? 'channel' : 'bot'; }
+// "test": true in CONFIG keeps a product (our own test channel) out of the client dashboards
+function kindOf(key) { var p = product(key); return p && p.test ? 'test' : isChannel(p) ? 'channel' : 'bot'; }
 
 function dayKey(v) {
   var d = v instanceof Date ? v : new Date(v);
@@ -1162,6 +1171,73 @@ function writeDaily() {
   sh.getRange(2, 1, rows.length, SHEETS.daily.length).setValues(rows.map(function (r) {
     return [r.date, r.product, kindOf(r.product), r.clicks, r.taps, r.subs, r.unsubs, r.organic_subs, r.bot_starts, r.regs, r.deps, r.dep_sum];
   }));
+}
+
+// ---------- menu in the Google Sheet ----------
+// Settings are changed from here, not in Project Settings: that page saves every property at once and, while ads run,
+// would overwrite clicks parked in the buffer and the link pools. This menu changes only what it is asked to change.
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('MBR Bridge')
+    .addItem('Подключить пиксель и CAPI', 'menuPixel')
+    .addItem('Проверка перед запуском', 'menuCheck')
+    .addItem('Обновить статистику сейчас', 'refreshFunnel')
+    .addToUi();
+}
+
+/** Puts one pixel (and optionally a CAPI token and a test code) on the given products. Returns what was changed. */
+function applyPixel(keys, pixelId, capiToken, testCode) {
+  pixelId = String(pixelId || '').replace(/\D/g, '');
+  if (!pixelId) throw new Error('pixel id: only digits');
+  var props = PropertiesService.getScriptProperties();
+  return withLock(function () {
+    var conf = JSON.parse(props.getProperty('CONFIG'));
+    var done = [];
+    keys.forEach(function (k) {
+      k = String(k).trim();
+      var p = conf.products[k];
+      if (!p) return;
+      p.pixel_id = pixelId;
+      if (testCode !== undefined) p.test_event_code = String(testCode || '').trim();
+      done.push(k);
+    });
+    if (!done.length) throw new Error('no such products: ' + keys.join(', '));
+    props.setProperty('CONFIG', JSON.stringify(conf));
+    if (capiToken) {
+      // one token property, the rest of the products read it through capi_from
+      props.setProperty('CAPI_' + done[0], String(capiToken).trim());
+      done.slice(1).forEach(function (k) {
+        if (!conf.products[k].capi_from && !props.getProperty('CAPI_' + k)) conf.products[k].capi_from = done[0];
+      });
+      props.setProperty('CONFIG', JSON.stringify(conf));
+    }
+    _cfg = null;
+    return done;
+  });
+}
+
+function menuPixel() {
+  var ui = SpreadsheetApp.getUi();
+  var keys = Object.keys(cfg().products);
+  var a = ui.prompt('Пиксель', 'Продукты через запятую. Есть: ' + keys.join(', '), ui.ButtonSet.OK_CANCEL);
+  if (a.getSelectedButton() !== ui.Button.OK) return;
+  var b = ui.prompt('Пиксель', 'ID пикселя (только цифры)', ui.ButtonSet.OK_CANCEL);
+  if (b.getSelectedButton() !== ui.Button.OK) return;
+  var c = ui.prompt('Conversions API', 'Токен из Events Manager. Пусто = оставить как есть', ui.ButtonSet.OK_CANCEL);
+  if (c.getSelectedButton() !== ui.Button.OK) return;
+  var d = ui.prompt('Тестовый код', 'test_event_code для проверки в Events Manager. Пусто = боевой режим', ui.ButtonSet.OK_CANCEL);
+  if (d.getSelectedButton() !== ui.Button.OK) return;
+  try {
+    var done = applyPixel(a.getResponseText().split(','), b.getResponseText(), c.getResponseText(), d.getResponseText());
+    ui.alert('Готово: ' + done.join(', ') + '\n\n' + checkText(done.map(product)).replace(/<[^>]+>/g, ''));
+  } catch (e) {
+    ui.alert('Не сохранено: ' + e.message);
+  }
+}
+
+function menuCheck() {
+  var list = Object.keys(cfg().products).map(product);
+  SpreadsheetApp.getUi().alert(checkText(list).replace(/<[^>]+>/g, ''));
 }
 
 // ---------- one-time setup (run from the editor) ----------
