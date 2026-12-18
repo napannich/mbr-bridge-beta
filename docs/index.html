@@ -153,7 +153,7 @@
         .then(function (r) { return r.json(); })
         .then(function (j) { if (j && j.link) { target = j.link; } else if (j && j.fallback) { fallback = j.fallback; } })
         .catch(function () {})
-        .finally(function () { $('go').classList.remove('wait'); $('go').href = target || fallback || '#'; });
+        .finally(function () { answered = true; $('go').classList.remove('wait'); $('go').href = target || fallback || '#'; });
       return;
     }
     var url = C.backend + '?' + new URLSearchParams(d).toString();
@@ -173,13 +173,13 @@
     setTimeout(first, 700); // give the pixel a moment to set _fbp
   }
 
-  var tapped = false;
+  var tapped = false, answered = false;
   $('go').addEventListener('click', function (ev) {
     first();
     if (!tapped) send(true); // second call: fbp and IP are known by now, marks "went to bot" / "pressed join"
     tapped = true;
-    // personal link already here: let the tap open it natively, so Telegram opens straight from the gesture
-    if (personal && target) { $('go').href = target; return; }
+    // answer already here (personal link, or the public channel when there is none): open it natively from the tap
+    if (personal && (target || answered)) { $('go').href = target || fallback || '#'; return; }
     ev.preventDefault();
     if (!personal) { setTimeout(function () { location.href = botUrl; }, 180); return; }
     // link still on its way: wait up to 7 s, then the public channel so nobody is stuck
