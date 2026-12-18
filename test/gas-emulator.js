@@ -55,7 +55,12 @@ function createEnv(opts) {
     console,
     Logger: { log: (...a) => ctx.__logs.push(a.join(' ')) },
     __logs: [],
-    PropertiesService: { getScriptProperties: () => ({ getProperty: k => (k === 'CONFIG' ? JSON.stringify(config) : ((opts.props || {})[k] || null)) }) },
+    PropertiesService: { getScriptProperties: () => ({
+      getProperty: k => (k === 'CONFIG' ? JSON.stringify(config) : ((opts.props || {})[k] || null)),
+      setProperty: (k, v) => { opts.props = opts.props || {}; opts.props[k] = String(v); },
+      deleteProperty: k => { if (opts.props) delete opts.props[k]; },
+      getProperties: () => Object.assign({ CONFIG: JSON.stringify(config) }, opts.props || {})
+    }) },
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ({
         getSheetByName: n => sheets[n] || null,
@@ -79,9 +84,11 @@ function createEnv(opts) {
     },
     Utilities: {
       DigestAlgorithm: { SHA_256: 'sha256' }, Charset: { UTF_8: 'utf8' },
-      formatDate: (d, tz, f) => d.toISOString().replace(/[-:T]/g, '').slice(0, 10),
+      getUuid: () => crypto.randomUUID(), sleep: ms => { ctx.__slept = (ctx.__slept || 0) + ms; },
+      formatDate: (d, tz, f) => (f === 'yyyy-MM-dd' ? d.toISOString().slice(0, 10) : d.toISOString().replace(/[-:T]/g, '').slice(0, 10)),
       computeDigest: (alg, s) => Array.from(crypto.createHash('sha256').update(s, 'utf8').digest()).map(b => (b > 127 ? b - 256 : b))
     },
+    Session: { getScriptTimeZone: () => 'Etc/UTC' },
     ScriptApp: {
       getProjectTriggers: () => triggers,
       deleteTrigger() {},
@@ -92,8 +99,10 @@ function createEnv(opts) {
   };
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(__dirname + '/../apps-script/Code.gs', 'utf8'), ctx);
+  // reading the clicks sheet in a test = "a minute later": parked clicks are flushed first, like the 1-minute trigger does
+  const view = new Proxy(sheets, { get(t, k) { if (k === 'clicks' && ctx.flushClicks) ctx.flushClicks(); return t[k]; } });
   return {
-    ctx, sheets, fetches, cache,
+    ctx, sheets: view, raw: sheets, fetches, cache,
     get: q => ctx.doGet({ parameter: q }).json(),
     post: (q, body) => ctx.doPost({ parameter: q, postData: { contents: JSON.stringify(body) } }).json()
   };

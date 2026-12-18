@@ -142,8 +142,9 @@ check('13 funnel sheet refresh + setup + setWebhooks', () => {
   assert.ok(env.sheets.funnel.rows.length > 2);
   env.ctx.setWebhooks();
   const hooks = env.fetches.filter(f => f.url.endsWith('/setWebhook'));
-  assert.strictEqual(hooks.length, 5);
+  assert.strictEqual(hooks.length, 4, 'chan_et and chan_req share one bot, so one webhook for both');
   assert.strictEqual(hooks[0].body.url, 'https://script.google.com/macros/s/TEST/exec?r=tg&p=xbet_in&s=hx');
+  assert.strictEqual(hooks.filter(h => h.url.includes('/botTC/')).length, 1);
 });
 check('15 admin /today /link /help, silent for users', () => {
   tgMsg('xbet_in', 'hx', 42, '/today');
@@ -276,6 +277,8 @@ check('28 channel link mode: landing gets a personal one-person invite link, sam
   const r = env.get({ r: 'join', p: 'chan_et', cid: 'CCCCCCCC0001', ua: UA, ip: '196.1.1.1', fbc: 'fb.1.1.FBC1', utm_campaign: 'et_tips_1' });
   assert.deepStrictEqual(r, { ok: true, link: 'https://t.me/+L_CCCCCCCC0001' });
   const c = tgCalls('createChatInviteLink').slice(-1)[0].body;
+  assert.ok(c.expire_date > Date.now() / 1000 + 6 * 86400, 'link dies by itself after a week');
+  delete c.expire_date;
   assert.deepStrictEqual(c, { chat_id: -1001, name: 'CCCCCCCC0001', member_limit: 1 });
   const n = tgCalls('createChatInviteLink').length;
   assert.strictEqual(env.get({ r: 'join', p: 'chan_et', cid: 'CCCCCCCC0001', ua: UA, go: '1' }).link, 'https://t.me/+L_CCCCCCCC0001');
