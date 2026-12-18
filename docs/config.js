@@ -22,7 +22,7 @@ window.MBR_CONFIG = {
         lang: "en"
       }
     },
-    // 1xBet Ethiopia, FB traffic into the client's own channels. pixel_id goes in when the FB team sends it.
+    // channel pages. pixel_id goes in when the pixel is ready.
     yetips: {
       mode: "channel", join: "link", bot: "mbr_bridge_bot", pixel_id: "",
       channel_url: "https://t.me/yetips",
@@ -49,7 +49,7 @@ window.MBR_CONFIG = {
       channel_url: "",
       texts: { title: "MBR Bridge test", members: "test channel", text: "Test page. Tap the button, join, then check /stats in the bot.", handle: "", logo: "logo.png", lang: "en" }
     }
-    // xbet_in: { bot: "...", pixel_id: "...", texts: { title: "...", accent: "#..." } }
+    // brand_in: { bot: "...", pixel_id: "...", texts: { title: "...", accent: "#..." } }
     // Channel mode: the page looks like the channel's Telegram preview, the button is a personal invite link.
     // join: "link" (straight in) | "request" (join request, bot approves at once) | "bot" (bot first, then the channel)
     // et_tips: { mode: "channel", join: "link", bot: "brand_bot", pixel_id: "...", channel_url: "https://t.me/et_tips",
