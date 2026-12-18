@@ -216,7 +216,12 @@ function capi(p, eventName, eventId, click, extra, tgId, eventTime) {
     return 'net_error';
   }
   var code = r.getResponseCode();
-  if (code !== 200) log('error', p.key + ' CAPI ' + eventName + ' ' + eventId + ' ' + code + ' ' + r.getContentText().slice(0, 300));
+  if (code !== 200) {
+    log('error', p.key + ' CAPI ' + eventName + ' ' + eventId + ' ' + code + ' ' + r.getContentText().slice(0, 300));
+    var why = '';
+    try { why = JSON.parse(r.getContentText()).error.message || ''; } catch (e) { why = ''; }
+    alertOwner(p, 'capi_' + p.key, '🔴 <b>' + esc(p.key) + '</b>\nFB не принял событие ' + esc(eventName) + ' (код ' + code + ')' + (why ? ': ' + esc(why.slice(0, 200)) : '') + '\nПроверь пиксель и токен Conversions API. События повторятся сами, когда починим.');
+  }
   return code;
 }
 
@@ -356,6 +361,7 @@ function flushClicks() {
     var all = props.getProperties();
     var keys = Object.keys(all).filter(function (k) { return k.indexOf(BUF) === 0; });
     if (!keys.length) return 0;
+    if (keys.length > 1500) alertOwner(primaryAny(), 'backlog', '⚠️ В очереди на запись ' + keys.length + ' кликов. Таблица не успевает, статистика отстаёт. Напиши, посмотрим нагрузку.');
     var bad = [], rows = [];
     keys.forEach(function (k) {
       var a = null;
@@ -418,6 +424,7 @@ function joinLink(q) {
       // a ready link from the pool: no Telegram call while the visitor waits, and no Telegram rate limit at peaks
       link = popPoolLink(p);
       if (!link) link = newInviteLink(p, String(q.cid).slice(0, 32)); // pool empty: make one now, named by the click id
+      if (!link && wasWorking(p)) alertOwner(p, 'nolink_' + p.key, '🔴 <b>' + esc(p.key) + '</b>\nЗапас ссылок пуст и новые не создаются. Люди уходят в публичный канал, подписки не привязываются к рекламе. Проверь /check.');
       if (link) {
         cache.put('inv_' + q.cid, link, 21600);
         cache.put('lnk_' + link, q.cid, 21600);
@@ -488,7 +495,11 @@ function refillPools() {
       var name = 'p_' + Utilities.getUuid().replace(/-/g, '').slice(0, 12);
       var res = newInviteLink(p, name, true);
       if (res && res.wait) { Utilities.sleep(Math.min(res.wait, 15000)); continue; }
-      if (!res) break; // bot is not admin or the channel is gone: /check shows why
+      if (!res) { // bot is not admin or the channel is gone: /check shows why
+        if (wasWorking(p)) alertOwner(p, 'links_' + p.key, '🔴 <b>' + esc(p.key) + '</b>\nЛичные ссылки перестали создаваться (бот потерял права в канале?). Запас: ' + have + '. Когда он кончится, подписки перестанут привязываться к рекламе. Проверь /check.');
+        break;
+      }
+      markWorking(p);
       fresh.push({ l: res, t: Date.now() });
       if (fresh.length % 10 === 0) { addToPool(props, p, fresh); have += fresh.length; made += fresh.length; fresh = []; }
     }
@@ -517,11 +528,99 @@ function clickByLink(url) {
   return row ? String(rowObj(sh, 'clicks', row).click_id || '') : '';
 }
 
+/** Any product with a bot token: used to send alerts that are not about one channel. */
+function primaryAny() {
+  var ks = Object.keys(cfg().products);
+  for (var i = 0; i < ks.length; i++) { var p = product(ks[i]); if (p.bot_token) return p; }
+  return product(ks[0]);
+}
+
 /** One minute job: parked clicks to the sheet, then fresh invite links into the pools. */
 function everyMinute() {
   [flushClicks, refillPools].forEach(function (fn) {
-    try { fn(); } catch (err) { log('error', 'job ' + fn.name + ' ' + err); }
+    try { fn(); } catch (err) {
+      log('error', 'job ' + fn.name + ' ' + err);
+      alertOwner(primaryAny(), 'job_' + fn.name, '⚠️ Минутная задача ' + fn.name + ' упала: ' + esc(String(err).slice(0, 200)));
+    }
   });
+}
+
+// ---------- alerts to the owner in Telegram ----------
+// Sent by the bot to "alert_ids" from CONFIG (default: the first admin id). Each kind of alert at most once per hour,
+// so a broken channel does not turn into a stream of messages.
+
+function alertIds() {
+  var c = cfg();
+  var ids = c.alert_ids && c.alert_ids.length ? c.alert_ids : c.admin_ids.slice(0, 1);
+  return ids.map(String);
+}
+
+function alertOwner(p, kind, text, ttl) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var ck = 'alert_' + kind;
+    if (ttl !== 0 && cache.get(ck)) return false;
+    if (ttl !== 0) cache.put(ck, '1', ttl || 3600);
+    alertIds().forEach(function (id) {
+      tg(p, 'sendMessage', { chat_id: Number(id), text: text, parse_mode: 'HTML', disable_web_page_preview: true });
+    });
+    return true;
+  } catch (e) { return false; }
+}
+
+/**
+ * Telegram tells the bot when its own role in a channel changes: added as admin, rights changed, removed.
+ * The owner hears about it at once: "can launch" when the client adds the bot, "traffic is not counted" when it is removed.
+ */
+function handleMyChatMember(hookProduct, u) {
+  var chat = u.chat || {};
+  if (chat.type && chat.type !== 'channel' && chat.type !== 'supergroup') return;
+  var m = u.new_chat_member || {};
+  var p = productByChat(chat.id);
+  if (!p && chat.username) { // channel known only by its @name so far: remember its id
+    var ps = cfg().products;
+    for (var k in ps) {
+      var x = product(k);
+      if (isChannel(x) && !x.channel_id && channelHandle(x).toLowerCase() === '@' + String(chat.username).toLowerCase()) {
+        x.channel_id = String(chat.id);
+        PropertiesService.getScriptProperties().setProperty('CHID_' + k, String(chat.id));
+        p = x; break;
+      }
+    }
+  }
+  var title = esc(chat.title || chat.username || chat.id);
+  if (!p) {
+    if (m.status === 'administrator') alertOwner(hookProduct, 'unknown_' + chat.id, '❔ Бота добавили админом в канал «' + title + '» (id ' + chat.id + '), которого нет в настройках.', 0);
+    return;
+  }
+  var name = '<b>' + esc(p.key) + '</b> · ' + title;
+  if (m.status === 'administrator' || m.status === 'creator') {
+    if (m.status === 'administrator' && !m.can_invite_users) {
+      alertOwner(p, 'rights_' + p.key, '⚠️ ' + name + '\nБот админ, но без права «Добавление подписчиков» (Add Subscribers). Личные ссылки не создаются, подписки не привязываются к рекламе.', 0);
+      return;
+    }
+    var made = joinMode(p) === 'bot' ? 'skip' : newInviteLink(p, 'p_' + Utilities.getUuid().replace(/-/g, '').slice(0, 12));
+    if (made && made !== 'skip' && poolSize(p)) addToPool(PropertiesService.getScriptProperties(), p, [{ l: made, t: Date.now() }]);
+    if (made) markWorking(p);
+    alertOwner(p, 'rights_' + p.key, made
+      ? '✅ ' + name + '\nБот админ канала, личные ссылки создаются. Запас ссылок наберётся за пару минут. /check покажет остальное.'
+      : '⚠️ ' + name + '\nБот админ, право есть, но ссылка не создалась. Посмотри /check и вкладку log.', 0);
+    return;
+  }
+  alertOwner(p, 'rights_' + p.key, '🔴 ' + name + '\nБота убрали из админов канала. Подписки с рекламы не считаются и в FB не уходят, люди попадают в канал по обычной ссылке.', 0);
+}
+
+/** Remembers that the channel worked at least once, so later failures are worth an alert (a channel never set up is not). */
+function markWorking(p) {
+  var cache = CacheService.getScriptCache();
+  if (cache.get('okc_' + p.key)) return;
+  var props = PropertiesService.getScriptProperties();
+  if (!props.getProperty('OK_' + p.key)) props.setProperty('OK_' + p.key, '1');
+  cache.put('okc_' + p.key, '1', 21600);
+}
+
+function wasWorking(p) {
+  return !!(CacheService.getScriptCache().get('okc_' + p.key) || PropertiesService.getScriptProperties().getProperty('OK_' + p.key));
 }
 
 function productByChat(chatId) {
@@ -624,6 +723,7 @@ function handleUpdate(p, upd) {
 
   if (upd.chat_join_request) return handleJoinRequest(upd.chat_join_request);
   if (upd.chat_member) return handleChatMember(upd.chat_member);
+  if (upd.my_chat_member) return handleMyChatMember(p, upd.my_chat_member);
 
   var msg = upd.message || {};
   var chatId = msg.chat && msg.chat.id;
@@ -1267,7 +1367,7 @@ function setWebhooks() {
     var p = primaryOf(p0);
     var key = p.key;
     var url = base + '?r=tg&p=' + encodeURIComponent(key) + (p.webhook_secret ? '&s=' + encodeURIComponent(p.webhook_secret) : '');
-    var r = tg(p, 'setWebhook', { url: url, allowed_updates: ['message', 'chat_member', 'chat_join_request'], drop_pending_updates: true });
+    var r = tg(p, 'setWebhook', { url: url, allowed_updates: ['message', 'chat_member', 'chat_join_request', 'my_chat_member'], drop_pending_updates: true });
     // a bot that only watches channels has no public commands
     var watcher = isChannel(p) && joinMode(p) !== 'bot';
     tg(p, 'setMyCommands', { commands: watcher ? [] : [{ command: 'start', description: 'Get the bonus' }] });
