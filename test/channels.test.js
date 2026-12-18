@@ -250,6 +250,80 @@ check('47 sheet menu: one pixel and one CAPI token onto several channels without
   delete props.c_KEEPME000001;
 });
 
+check('48 alerts: owner hears at once when the client adds the bot, cuts its rights or removes it; second admin is not disturbed', () => {
+  let linkOk = true, capiCode = 200;
+  const out = [];
+  const ae = createEnv({
+    config: { postback_secret: 'pb', admin_ids: ['42', '77'], products: {
+      demo: { bot_username: 'b', webhook_secret: 'w' },
+      ch: { mode: 'channel', join: 'link', channel_url: 'https://t.me/clientchan', token_from: 'demo', pixel_id: '5', link_pool: 3, webhook_secret: 'w' },
+      idle: { mode: 'channel', join: 'link', channel_id: -300, token_from: 'demo', link_pool: 3 } } },
+    props: { TOKEN_demo: 'TA', CAPI_ch: 'CA' },
+    fetchHandler(rec) {
+      if (rec.url.includes('graph.facebook.com')) return capiCode === 200 ? { code: 200, body: { events_received: 1 } } : { code: capiCode, body: { error: { message: 'Invalid OAuth access token' } } };
+      if (rec.url.endsWith('/sendMessage')) { out.push(rec.body); return null; }
+      if (rec.url.endsWith('/getChat')) return { code: 400, body: { ok: false } };
+      if (rec.url.endsWith('/createChatInviteLink')) {
+        if (!linkOk || rec.body.chat_id === -300) return { code: 403, body: { ok: false } };
+        return { code: 200, body: { ok: true, result: { invite_link: 'https://t.me/+' + rec.body.name } } };
+      }
+      return null;
+    }
+  });
+  const P = () => ae.ctx.PropertiesService.getScriptProperties();
+  let uid = 1;
+  const role = (chat, status, extra) => ae.post({ r: 'tg', p: 'demo', s: 'w' }, { update_id: uid++, my_chat_member: { chat, from: { id: 1 }, date: 1,
+    old_chat_member: { status: 'left', user: { id: 555, is_bot: true } }, new_chat_member: Object.assign({ status, user: { id: 555, is_bot: true } }, extra || {}) } });
+  const CH = { id: -100777, type: 'channel', title: 'Client <Chan>', username: 'ClientChan' };
+  // client adds the bot with the right: id is learned from the update, a link is made, owner gets the good news
+  role(CH, 'administrator', { can_invite_users: true });
+  assert.strictEqual(P().getProperty('CHID_ch'), '-100777');
+  assert.strictEqual(JSON.parse(P().getProperty('pool_ch')).length, 1);
+  assert.strictEqual(P().getProperty('OK_ch'), '1');
+  assert.strictEqual(out.length, 1);
+  assert.strictEqual(out[0].chat_id, 42);
+  assert.ok(out[0].text.startsWith('✅') && out[0].text.includes('Client &lt;Chan&gt;') && out[0].text.includes('<b>ch</b>'));
+  // rights cut, then bot removed: both reported at once (no hourly throttle on role changes)
+  role(CH, 'administrator', { can_invite_users: false });
+  role(CH, 'left');
+  assert.ok(out[1].text.startsWith('⚠️') && out[1].text.includes('Add Subscribers'));
+  assert.ok(out[2].text.startsWith('🔴') && out[2].text.includes('убрали'));
+  // unknown channel and a plain group chat
+  role({ id: -100999, type: 'channel', title: 'Other' }, 'administrator', { can_invite_users: true });
+  assert.ok(out[3].text.startsWith('❔'));
+  role({ id: 5, type: 'private' }, 'member');
+  assert.strictEqual(out.length, 4);
+  // links stop on a channel that worked: one alert per hour; a channel that never worked stays quiet
+  linkOk = false;
+  ae.ctx.refillPools(); ae.ctx.refillPools();
+  const links = out.filter(m => m.text.includes('перестали создаваться'));
+  assert.strictEqual(links.length, 1);
+  assert.ok(links[0].text.includes('<b>ch</b>'));
+  assert.ok(!out.some(m => m.text.includes('<b>idle</b>')));
+  // pool empty and no link for a visitor: alert, visitor still gets the public channel
+  P().setProperty('pool_ch', '[]');
+  const r = ae.get({ r: 'join', p: 'ch', cid: 'ALERTclick01', ua: UA, fbc: 'fb.1.1.A' });
+  assert.strictEqual(r.fallback, 'https://t.me/clientchan');
+  assert.strictEqual(out.filter(m => m.text.includes('Запас ссылок пуст')).length, 1);
+  // FB rejects the event: alert with the reason, once
+  capiCode = 400; linkOk = true;
+  const r2 = ae.get({ r: 'join', p: 'ch', cid: 'ALERTclick02', ua: UA, fbc: 'fb.1.1.B' });
+  const join = u => ae.post({ r: 'tg', p: 'demo', s: 'w' }, { update_id: uid++, chat_member: { chat: { id: -100777 }, from: { id: u }, date: 1,
+    old_chat_member: { status: 'left', user: { id: u } }, new_chat_member: { status: 'member', user: { id: u } }, invite_link: { invite_link: r2.link, name: r2.link.split('+')[1] } } });
+  join(8101); join(8102);
+  const fb = out.filter(m => m.text.includes('FB не принял'));
+  assert.strictEqual(fb.length, 1);
+  assert.ok(fb[0].text.includes('Subscribe') && fb[0].text.includes('400') && fb[0].text.includes('Invalid OAuth'));
+  assert.ok(out.every(m => m.chat_id === 42), 'only the owner gets alerts');
+});
+check('49 alert_ids in CONFIG overrides who gets alerts', () => {
+  const out = [];
+  const ae = createEnv({ config: { postback_secret: 'pb', admin_ids: ['42'], alert_ids: ['900', '901'], products: { c: { mode: 'channel', join: 'link', channel_id: -1, bot_token: 'T' } } },
+    fetchHandler: rec => { if (rec.url.endsWith('/sendMessage')) out.push(rec.body.chat_id); return null; } });
+  ae.post({ r: 'tg', p: 'c' }, { update_id: 1, my_chat_member: { chat: { id: -1, type: 'channel', title: 'C' }, new_chat_member: { status: 'kicked', user: { id: 5 } } } });
+  assert.deepStrictEqual(out, [900, 901]);
+});
+
 results.forEach(r => console.log(r[0], '|', r[1]));
 const failed = results.filter(r => r[0] === 'FAIL').length;
 console.log(`\n${results.length - failed}/${results.length} passed`);

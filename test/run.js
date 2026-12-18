@@ -5,8 +5,8 @@ const { createEnv } = require('./gas-emulator');
 const config = {
   postback_secret: 'pb', admin_ids: ['42'],
   products: {
-    xbet_in: { bot_username: 'xbet_bot', bot_token: 'TX', pixel_id: '111', capi_token: 'CX', webhook_secret: 'hx',
-      offer_url: 'https://x.example/?sub1={click_id}', landing_url: 'https://go.example/?p=xbet_in', texts: { bot_button: 'Play X' } },
+    brand_in: { bot_username: 'brandx_bot', bot_token: 'TX', pixel_id: '111', capi_token: 'CX', webhook_secret: 'hx',
+      offer_url: 'https://x.example/?sub1={click_id}', landing_url: 'https://go.example/?p=brand_in', texts: { bot_button: 'Play X' } },
     diwa_in: { bot_username: 'diwa_bot', pixel_id: '222', webhook_secret: 'hd',
       offer_url: 'https://d.example/?s={click_id}', texts: { bot_button: 'Download' } },
     chan_et: { mode: 'channel', join: 'link', channel_id: -1001, channel_url: 'https://t.me/et_tips', bot_token: 'TC', pixel_id: '333', capi_token: 'CC',
@@ -55,13 +55,13 @@ const lastTg = token => tgSent.filter(x => x.url.includes('/bot' + token + '/sen
 const leads = cid => metaEvents.filter(e => e.event_id === 'lead_' + cid);
 
 check('1 click from landing is saved', () => {
-  assert.deepStrictEqual(click('xbet_in', 'AAAAAAAA0001', { fbclid: 'FB1', fbc: 'fb.1.1.FB1' }), { ok: true });
-  assert.strictEqual(click('xbet_in', 'AAAAAAAA0001', { fbp: 'fb.1.2.333', go: '1' }).updated, true);
+  assert.deepStrictEqual(click('brand_in', 'AAAAAAAA0001', { fbclid: 'FB1', fbc: 'fb.1.1.FB1' }), { ok: true });
+  assert.strictEqual(click('brand_in', 'AAAAAAAA0001', { fbp: 'fb.1.2.333', go: '1' }).updated, true);
   const row = env.sheets.clicks.rows[1];
   assert.strictEqual(row[5], 'fb.1.2.333'); assert.ok(row[12], 'to_bot_ts set');
 });
 check('2 /start with click id -> button with sub id + Lead with fbc/fbp/ua/ip', () => {
-  tgMsg('xbet_in', 'hx', 1001, '/start AAAAAAAA0001');
+  tgMsg('brand_in', 'hx', 1001, '/start AAAAAAAA0001');
   const m = lastTg('TX').body;
   assert.strictEqual(m.parse_mode, 'HTML');
   assert.deepStrictEqual(m.reply_markup.inline_keyboard[0][0], { text: 'Play X', url: 'https://x.example/?sub1=AAAAAAAA0001' });
@@ -73,7 +73,7 @@ check('2 /start with click id -> button with sub id + Lead with fbc/fbp/ua/ip', 
 check('3 Telegram re-sends the same update -> handled once', () => {
   const n = tgSent.length;
   const upd = { update_id: 999, message: { text: '/start AAAAAAAA0001', chat: { id: 1001 }, from: { id: 1001 } } };
-  env.post({ r: 'tg', p: 'xbet_in', s: 'hx' }, upd); env.post({ r: 'tg', p: 'xbet_in', s: 'hx' }, upd);
+  env.post({ r: 'tg', p: 'brand_in', s: 'hx' }, upd); env.post({ r: 'tg', p: 'brand_in', s: 'hx' }, upd);
   assert.strictEqual(tgSent.length, n + 1); assert.strictEqual(leads('AAAAAAAA0001').length, 1);
 });
 check('4 reg + first dep -> CompleteRegistration, then Purchase + FirstDeposit with value', () => {
@@ -90,52 +90,52 @@ check('5 duplicate deposit postback ignored', () => {
 });
 check('6 wrong secrets are rejected', () => {
   assert.strictEqual(env.get({ r: 'pb', secret: 'x', sub_id: 'AAAAAAAA0001', event: 'dep' }).reason, 'forbidden');
-  const n = tgSent.length; tgMsg('xbet_in', 'WRONG', 1001, '/start'); assert.strictEqual(tgSent.length, n);
+  const n = tgSent.length; tgMsg('brand_in', 'WRONG', 1001, '/start'); assert.strictEqual(tgSent.length, n);
   assert.strictEqual(env.get({ r: 'stats', secret: 'x' }).reason, 'forbidden');
 });
 check('7 iOS without pixel cookie still matched by fbc', () => {
-  click('xbet_in', 'AAAAAAAA0002', { fbclid: 'FB2', fbc: 'fb.1.1.FB2' });
-  tgMsg('xbet_in', 'hx', 1002, '/start AAAAAAAA0002');
+  click('brand_in', 'AAAAAAAA0002', { fbclid: 'FB2', fbc: 'fb.1.1.FB2' });
+  tgMsg('brand_in', 'hx', 1002, '/start AAAAAAAA0002');
   const ud = leads('AAAAAAAA0002')[0].user_data; assert.ok(ud.fbc && !ud.fbp);
 });
 check('8 organic /start, later from an ad -> attributed to the ad', () => {
-  tgMsg('xbet_in', 'hx', 1003, '/start');
+  tgMsg('brand_in', 'hx', 1003, '/start');
   assert.ok(lastTg('TX').body.reply_markup.inline_keyboard[0][0].url.endsWith('sub1=tg1003'));
-  click('xbet_in', 'AAAAAAAA0003', { fbc: 'fb.1.1.FB3' });
-  tgMsg('xbet_in', 'hx', 1003, '/start AAAAAAAA0003');
+  click('brand_in', 'AAAAAAAA0003', { fbc: 'fb.1.1.FB3' });
+  tgMsg('brand_in', 'hx', 1003, '/start AAAAAAAA0003');
   assert.strictEqual(leads('AAAAAAAA0003').length, 1);
 });
 check('9 restart and random text keep the original sub id', () => {
-  tgMsg('xbet_in', 'hx', 1001, '/start');
+  tgMsg('brand_in', 'hx', 1001, '/start');
   assert.ok(lastTg('TX').body.reply_markup.inline_keyboard[0][0].url.endsWith('AAAAAAAA0001'));
-  tgMsg('xbet_in', 'hx', 1001, 'hello');
+  tgMsg('brand_in', 'hx', 1001, 'hello');
   const m = lastTg('TX').body; assert.ok(m.text.includes('still waiting') && m.reply_markup.inline_keyboard[0][0].url.endsWith('AAAAAAAA0001'));
 });
 check('10 /start arrives before the click was saved -> sub id kept, Lead sent on next start', () => {
-  tgMsg('xbet_in', 'hx', 1004, '/start AAAAAAAA0004');
+  tgMsg('brand_in', 'hx', 1004, '/start AAAAAAAA0004');
   assert.ok(lastTg('TX').body.reply_markup.inline_keyboard[0][0].url.endsWith('AAAAAAAA0004'));
   assert.strictEqual(leads('AAAAAAAA0004').length, 0);
-  click('xbet_in', 'AAAAAAAA0004', { fbc: 'fb.1.1.FB4' });
-  tgMsg('xbet_in', 'hx', 1004, '/start AAAAAAAA0004');
+  click('brand_in', 'AAAAAAAA0004', { fbc: 'fb.1.1.FB4' });
+  tgMsg('brand_in', 'hx', 1004, '/start AAAAAAAA0004');
   assert.strictEqual(leads('AAAAAAAA0004').length, 1);
 });
 check('11 two products: own bot, pixel, offer; click id from one product does not count in the other', () => {
   click('diwa_in', 'DDDDDDDD0001', { fbc: 'fb.1.1.FBD' });
-  tgMsg('diwa_in', 'hd', 1001, '/start DDDDDDDD0001'); // same person as in xbet, separate user per product
+  tgMsg('diwa_in', 'hd', 1001, '/start DDDDDDDD0001'); // same person as in brandx, separate user per product
   assert.deepStrictEqual(lastTg('TD').body.reply_markup.inline_keyboard[0][0], { text: 'Download', url: 'https://d.example/?s=DDDDDDDD0001' });
   assert.ok(leads('DDDDDDDD0001')[0].url.includes('/222/events'));
   tgMsg('diwa_in', 'hd', 2001, '/start AAAAAAAA0005');
-  click('xbet_in', 'AAAAAAAA0005', {});
+  click('brand_in', 'AAAAAAAA0005', {});
   assert.strictEqual(leads('AAAAAAAA0005').length, 0);
 });
 check('12 admin /stats in the bot and stats API', () => {
-  tgMsg('xbet_in', 'hx', 42, '/stats');
-  assert.ok(lastTg('TX').body.text.includes('MBR Bridge · xbet_in'));
+  tgMsg('brand_in', 'hx', 42, '/stats');
+  assert.ok(lastTg('TX').body.text.includes('MBR Bridge · brand_in'));
   assert.ok(lastTg('TX').body.text.includes('Депы: <b>'));
-  const n = tgSent.length; tgMsg('xbet_in', 'hx', 7, '/stats'); assert.strictEqual(tgSent.length, n);
-  const s = env.get({ r: 'stats', secret: 'pb', p: 'xbet_in' }).rows;
+  const n = tgSent.length; tgMsg('brand_in', 'hx', 7, '/stats'); assert.strictEqual(tgSent.length, n);
+  const s = env.get({ r: 'stats', secret: 'pb', p: 'brand_in' }).rows;
   const r = s.find(x => x.campaign === 'c_AAAAAAAA0001');
-  assert.deepStrictEqual(r, { product: 'xbet_in', campaign: 'c_AAAAAAAA0001', clicks: 1, to_bot: 1, bot_starts: 1, regs: 1, ftds: 1, deps: 1, dep_sum: 25, subs: 0, unsubs: 0 });
+  assert.deepStrictEqual(r, { product: 'brand_in', campaign: 'c_AAAAAAAA0001', clicks: 1, to_bot: 1, bot_starts: 1, regs: 1, ftds: 1, deps: 1, dep_sum: 25, subs: 0, unsubs: 0 });
 });
 check('13 funnel sheet refresh + setup + setWebhooks', () => {
   env.ctx.setup(); env.ctx.refreshFunnel();
@@ -143,32 +143,32 @@ check('13 funnel sheet refresh + setup + setWebhooks', () => {
   env.ctx.setWebhooks();
   const hooks = env.fetches.filter(f => f.url.endsWith('/setWebhook'));
   assert.strictEqual(hooks.length, 4, 'chan_et and chan_req share one bot, so one webhook for both');
-  assert.strictEqual(hooks[0].body.url, 'https://script.google.com/macros/s/TEST/exec?r=tg&p=xbet_in&s=hx');
+  assert.strictEqual(hooks[0].body.url, 'https://script.google.com/macros/s/TEST/exec?r=tg&p=brand_in&s=hx');
   assert.strictEqual(hooks.filter(h => h.url.includes('/botTC/')).length, 1);
 });
 check('15 admin /today /link /help, silent for users', () => {
-  tgMsg('xbet_in', 'hx', 42, '/today');
+  tgMsg('brand_in', 'hx', 42, '/today');
   assert.ok(lastTg('TX').body.text.includes('Сегодня'));
-  tgMsg('xbet_in', 'hx', 42, '/link');
+  tgMsg('brand_in', 'hx', 42, '/link');
   const l = lastTg('TX').body.text;
-  assert.ok(l.includes('https://go.example/?p=xbet_in&amp;utm_source=fb&amp;utm_campaign={{campaign.name}}'));
+  assert.ok(l.includes('https://go.example/?p=brand_in&amp;utm_source=fb&amp;utm_campaign={{campaign.name}}'));
   assert.ok(l.includes('r=pb&amp;secret=pb&amp;sub_id={sub}&amp;event=dep'));
-  tgMsg('xbet_in', 'hx', 42, '/help@xbet_bot');
+  tgMsg('brand_in', 'hx', 42, '/help@brandx_bot');
   assert.ok(lastTg('TX').body.text.includes('/today'));
-  const n = tgSent.length; tgMsg('xbet_in', 'hx', 7, '/link'); assert.strictEqual(tgSent.length, n);
+  const n = tgSent.length; tgMsg('brand_in', 'hx', 7, '/link'); assert.strictEqual(tgSent.length, n);
 });
 check('16 welcome banner, falls back to text if the image fails', () => {
-  config.products.xbet_in.texts.bot_photo = 'https://img.example/banner.jpg'; env.ctx._cfg = null;
-  tgMsg('xbet_in', 'hx', 3001, '/start AAAAAAAA0001');
+  config.products.brand_in.texts.bot_photo = 'https://img.example/banner.jpg'; env.ctx._cfg = null;
+  tgMsg('brand_in', 'hx', 3001, '/start AAAAAAAA0001');
   const ph = tgSent.filter(x => x.url.endsWith('/sendPhoto')).slice(-1)[0];
   assert.strictEqual(ph.body.photo, 'https://img.example/banner.jpg');
   assert.ok(ph.body.reply_markup.inline_keyboard[0][0].url.includes('AAAAAAAA0001'));
-  config.products.xbet_in.texts.bot_photo = 'https://img.example/broken.jpg'; env.ctx._cfg = null;
+  config.products.brand_in.texts.bot_photo = 'https://img.example/broken.jpg'; env.ctx._cfg = null;
   const before = tgSent.length;
-  tgMsg('xbet_in', 'hx', 3002, '/start AAAAAAAA0001');
+  tgMsg('brand_in', 'hx', 3002, '/start AAAAAAAA0001');
   const after = tgSent.slice(before).map(x => x.url.split('/').pop());
   assert.deepStrictEqual(after.filter(x => x !== 'getWebhookInfo'), ['sendPhoto', 'sendMessage']);
-  delete config.products.xbet_in.texts.bot_photo; env.ctx._cfg = null;
+  delete config.products.brand_in.texts.bot_photo; env.ctx._cfg = null;
 });
 check('17 admins get their own command menu', () => {
   const m = env.fetches.filter(f => f.url.endsWith('/setMyCommands') && f.body.scope);
@@ -180,26 +180,26 @@ check('18 second deposit is a plain Purchase, FTD counted once', () => {
   const r = env.get({ r: 'pb', secret: 'pb', sub_id: 'AAAAAAAA0001', event: 'dep', amount: '40', currency: 'USD', tx: 'T2' });
   assert.strictEqual(r.event, 'dep');
   const evs = metaEvents.slice(n); assert.deepStrictEqual(evs.map(e => e.event_name), ['Purchase']);
-  const s = env.get({ r: 'stats', secret: 'pb', p: 'xbet_in' }).rows.find(x => x.campaign === 'c_AAAAAAAA0001');
+  const s = env.get({ r: 'stats', secret: 'pb', p: 'brand_in' }).rows.find(x => x.campaign === 'c_AAAAAAAA0001');
   assert.strictEqual(s.ftds, 1); assert.strictEqual(s.deps, 2); assert.strictEqual(s.dep_sum, 65);
 });
 check('19 partner sends ftd and dep for the same transaction -> counted once', () => {
-  click('xbet_in', 'AAAAAAAA0006', { fbc: 'fb.1.1.FB6' }); tgMsg('xbet_in', 'hx', 1006, '/start AAAAAAAA0006');
+  click('brand_in', 'AAAAAAAA0006', { fbc: 'fb.1.1.FB6' }); tgMsg('brand_in', 'hx', 1006, '/start AAAAAAAA0006');
   assert.strictEqual(env.get({ r: 'pb', secret: 'pb', sub_id: 'AAAAAAAA0006', event: 'ftd', amount: '10', tx: 'T6' }).event, 'ftd');
   assert.strictEqual(env.get({ r: 'pb', secret: 'pb', sub_id: 'AAAAAAAA0006', event: 'dep', amount: '10', tx: 'T6' }).duplicate, true);
 });
 check('20 user who found the bot without an ad: reg/dep still tracked, sent as chat event', () => {
-  tgMsg('xbet_in', 'hx', 1010, '/start');
+  tgMsg('brand_in', 'hx', 1010, '/start');
   const n = metaEvents.length;
   assert.strictEqual(env.get({ r: 'pb', secret: 'pb', sub_id: 'tg1010', event: 'reg' }).capi_status, 200);
   const e = metaEvents[n];
   assert.strictEqual(e.action_source, 'chat'); assert.ok(e.user_data.external_id && !e.user_data.fbc && !e.event_source_url);
-  const org = env.get({ r: 'stats', secret: 'pb', p: 'xbet_in' }).rows.find(x => x.campaign === 'organic');
+  const org = env.get({ r: 'stats', secret: 'pb', p: 'brand_in' }).rows.find(x => x.campaign === 'organic');
   assert.ok(org && org.bot_starts >= 1 && org.regs === 1);
   assert.strictEqual(env.get({ r: 'pb', secret: 'pb', sub_id: 'tg999999', event: 'reg' }).reason, 'unknown sub_id');
 });
 check('21 Meta is down -> event kept, re-sent by the 15-minute job', () => {
-  click('xbet_in', 'AAAAAAAA0007', { fbc: 'fb.1.1.FB7' }); tgMsg('xbet_in', 'hx', 1007, '/start AAAAAAAA0007');
+  click('brand_in', 'AAAAAAAA0007', { fbc: 'fb.1.1.FB7' }); tgMsg('brand_in', 'hx', 1007, '/start AAAAAAAA0007');
   fail.meta = 1;
   assert.strictEqual(env.get({ r: 'pb', secret: 'pb', sub_id: 'AAAAAAAA0007', event: 'reg' }).capi_status, 500);
   const row = () => env.sheets.conversions.rows.find(r => r[2] === 'reg_AAAAAAAA0007');
@@ -209,8 +209,8 @@ check('21 Meta is down -> event kept, re-sent by the 15-minute job', () => {
   const n = metaEvents.length; env.ctx.retryCapi(); assert.strictEqual(metaEvents.length, n, 'nothing left to retry');
 });
 check('22 failed Lead is retried too', () => {
-  click('xbet_in', 'AAAAAAAA0008', { fbc: 'fb.1.1.FB8' });
-  fail.meta = 1; tgMsg('xbet_in', 'hx', 1008, '/start AAAAAAAA0008');
+  click('brand_in', 'AAAAAAAA0008', { fbc: 'fb.1.1.FB8' });
+  fail.meta = 1; tgMsg('brand_in', 'hx', 1008, '/start AAAAAAAA0008');
   assert.strictEqual(leads('AAAAAAAA0008').length, 0);
   env.ctx.retryCapi();
   assert.strictEqual(leads('AAAAAAAA0008').length, 1);
@@ -237,21 +237,21 @@ check('23 reminders: 3h and 24h after start, only for people without reg, stop i
   assert.deepStrictEqual(tgSent.slice(m).map(x => x.body.chat_id), [1008], 'blocked user skipped');
   const k = tgSent.length; r2[0] = ago(100); env.ctx.sendReminders(); assert.strictEqual(tgSent.length, k, 'only two reminders');
   // an old user nobody reminded (e.g. before this version): both windows missed -> no burst of messages
-  tgMsg('xbet_in', 'hx', 1013, '/start'); const r4 = st.find(r => r[3] === '1013'); r4[0] = ago(200);
+  tgMsg('brand_in', 'hx', 1013, '/start'); const r4 = st.find(r => r[3] === '1013'); r4[0] = ago(200);
   const j = tgSent.length; env.ctx.sendReminders(); env.ctx.sendReminders(); env.ctx.sendReminders();
   assert.strictEqual(tgSent.filter((x, i) => i >= j && x.body.chat_id === 1013 && x.url.endsWith('/sendMessage') && x.body.text.includes('still waiting')).length, 0);
   fail.tgBlocked.clear();
 });
 check('24 per-product events: send only FTD, skip repeat deposits; reminders off', () => {
-  config.products.xbet_in.events = { dep: [] }; config.products.xbet_in.reminders = []; env.ctx._cfg = null;
+  config.products.brand_in.events = { dep: [] }; config.products.brand_in.reminders = []; env.ctx._cfg = null;
   const n = metaEvents.length;
   const r = env.get({ r: 'pb', secret: 'pb', sub_id: 'AAAAAAAA0001', event: 'dep', amount: '5', tx: 'T3' });
   assert.strictEqual(r.ok, true); assert.strictEqual(r.capi_status, null); assert.strictEqual(metaEvents.length, n);
-  tgMsg('xbet_in', 'hx', 42, '/link'); assert.ok(lastTg('TX').body.text.includes('выключены'));
-  delete config.products.xbet_in.events; delete config.products.xbet_in.reminders; env.ctx._cfg = null;
+  tgMsg('brand_in', 'hx', 42, '/link'); assert.ok(lastTg('TX').body.text.includes('выключены'));
+  delete config.products.brand_in.events; delete config.products.brand_in.reminders; env.ctx._cfg = null;
 });
 check('25 partner time is used if fresh, ignored if older than 7 days', () => {
-  click('xbet_in', 'AAAAAAAA0011', { fbc: 'fb.1.1.FB11' }); tgMsg('xbet_in', 'hx', 1011, '/start AAAAAAAA0011');
+  click('brand_in', 'AAAAAAAA0011', { fbc: 'fb.1.1.FB11' }); tgMsg('brand_in', 'hx', 1011, '/start AAAAAAAA0011');
   const t = Math.floor(Date.now() / 1000) - 7200;
   env.get({ r: 'pb', secret: 'pb', sub_id: 'AAAAAAAA0011', event: 'reg', ts: String(t * 1000) });
   assert.strictEqual(metaEvents.slice(-1)[0].event_time, t);
@@ -259,10 +259,10 @@ check('25 partner time is used if fresh, ignored if older than 7 days', () => {
   assert.ok(Math.abs(metaEvents.slice(-1)[0].event_time - Date.now() / 1000) < 5);
 });
 check('27 /start before the click was saved -> Lead goes out from the job, no second /start needed', () => {
-  tgMsg('xbet_in', 'hx', 1012, '/start AAAAAAAA0012');
+  tgMsg('brand_in', 'hx', 1012, '/start AAAAAAAA0012');
   assert.strictEqual(leads('AAAAAAAA0012').length, 0);
   env.ctx.retryCapi(); assert.strictEqual(leads('AAAAAAAA0012').length, 0, 'still no click');
-  click('xbet_in', 'AAAAAAAA0012', { fbc: 'fb.1.1.FB12' });
+  click('brand_in', 'AAAAAAAA0012', { fbc: 'fb.1.1.FB12' });
   env.ctx.retryCapi(); assert.strictEqual(leads('AAAAAAAA0012').length, 1);
   env.ctx.retryCapi(); assert.strictEqual(leads('AAAAAAAA0012').length, 1);
 });
@@ -283,7 +283,7 @@ check('28 channel link mode: landing gets a personal one-person invite link, sam
   const n = tgCalls('createChatInviteLink').length;
   assert.strictEqual(env.get({ r: 'join', p: 'chan_et', cid: 'CCCCCCCC0001', ua: UA, go: '1' }).link, 'https://t.me/+L_CCCCCCCC0001');
   assert.strictEqual(tgCalls('createChatInviteLink').length, n, 'no second link for the same click');
-  assert.strictEqual(env.get({ r: 'join', p: 'xbet_in', cid: 'CCCCCCCC0002', ua: UA }).ok, false, 'bot products have no invite links');
+  assert.strictEqual(env.get({ r: 'join', p: 'brand_in', cid: 'CCCCCCCC0002', ua: UA }).ok, false, 'bot products have no invite links');
 });
 check('29 joined by the personal link -> one Subscribe with the click data; leave and come back = no second event', () => {
   env.post({ r: 'tg', p: 'chan_et', s: 'hc' }, member(-1001, 5001, 'left', 'member', { invite_link: 'https://t.me/+L_CCCCCCCC0001', name: 'CCCCCCCC0001' }));
@@ -346,7 +346,7 @@ check('33 channel bot mode: no reminder for people already in the channel; faile
 check('34 webhooks listen to channel joins; invite failure falls back to the public channel', () => {
   env.ctx.setWebhooks();
   const h = env.fetches.filter(f => f.url.endsWith('/setWebhook')).slice(-1)[0];
-  assert.deepStrictEqual(h.body.allowed_updates, ['message', 'chat_member', 'chat_join_request']);
+  assert.deepStrictEqual(h.body.allowed_updates, ['message', 'chat_member', 'chat_join_request', 'my_chat_member']);
   fail.invite = true;
   const r = env.get({ r: 'join', p: 'chan_et', cid: 'CCCCCCCC0003', ua: UA });
   fail.invite = false;
@@ -361,8 +361,8 @@ check('26 sheets made by the old version get the new columns', () => {
 });
 check('14 bad input never crashes', () => {
   assert.strictEqual(env.get({ r: 'click', p: 'nope', cid: 'AAAAAAAA0009' }).ok, false);
-  assert.strictEqual(env.get({ r: 'click', p: 'xbet_in', cid: '../x' }).ok, false);
-  assert.strictEqual(env.post({ r: 'tg', p: 'xbet_in', s: 'hx' }, { update_id: 77 }).ok, true);
+  assert.strictEqual(env.get({ r: 'click', p: 'brand_in', cid: '../x' }).ok, false);
+  assert.strictEqual(env.post({ r: 'tg', p: 'brand_in', s: 'hx' }, { update_id: 77 }).ok, true);
   assert.strictEqual(env.get({ r: 'pb', secret: 'pb', sub_id: 'nope', event: 'dep' }).reason, 'unknown sub_id');
   assert.strictEqual(env.get({}).ok, true);
 });
