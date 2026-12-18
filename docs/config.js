@@ -21,6 +21,33 @@ window.MBR_CONFIG = {
         logo: "logo.png",
         lang: "en"
       }
+    },
+    // 1xBet Ethiopia, FB traffic into the client's own channels. pixel_id goes in when the FB team sends it.
+    yetips: {
+      mode: "channel", join: "link", bot: "mbr_bridge_bot", pixel_id: "",
+      channel_url: "https://t.me/yetips",
+      texts: {
+        title: "በረከት ስፖርት Tips",
+        members: "46 172 subscribers",
+        text: "⚽️ የቤቲንግ ቀመሮች\n🆓 ነጻ ትኬቶች\n🎰 ምርጥ ኦዶች\n💯 ከምርጥ ምርጥ ትኬቶች ጋር ያገኛሉ!!",
+        handle: "t.me/yetips", logo: "yetips.jpg", lang: "am"
+      }
+    },
+    etsport: {
+      mode: "channel", join: "link", bot: "mbr_bridge_bot", pixel_id: "",
+      channel_url: "https://t.me/Et_sport_news",
+      texts: {
+        title: "ET Sport",
+        members: "15 753 subscribers",
+        text: "Ethiopia Sport\nየሀገር ውስጥ ስፖርታዊ መረጃዎች\nየውጪ ሀገር ስፖርታዊ መረጃዎች\nየቀጥታ ጨዋታዎች ውጤት ⌚\nስፖርታዊ ታሪኮች\nትንተናዎች",
+        handle: "t.me/Et_sport_news", logo: "etsport.jpg", lang: "am"
+      }
+    },
+    // our own test channel: run the whole path on a phone before launching a client channel
+    mbrtest: {
+      mode: "channel", join: "link", bot: "mbr_bridge_bot", pixel_id: "",
+      channel_url: "",
+      texts: { title: "MBR Bridge test", members: "test channel", text: "Test page. Tap the button, join, then check /stats in the bot.", handle: "", logo: "logo.png", lang: "en" }
     }
     // xbet_in: { bot: "...", pixel_id: "...", texts: { title: "...", accent: "#..." } }
     // Channel mode: the page looks like the channel's Telegram preview, the button is a personal invite link.

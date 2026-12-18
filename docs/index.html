@@ -163,6 +163,8 @@
 
   var sent = false;
   function first() { if (!sent) { sent = true; send(false); } }
+  // channel page: ask for the personal link at once, the IP goes with the tap call instead
+  if (personal) setTimeout(first, 50);
   if (C.ip_lookup) {
     var ctl = new AbortController(); setTimeout(function () { ctl.abort(); }, 900);
     fetch('https://api.ipify.org?format=json', { signal: ctl.signal }).then(function (r) { return r.json(); })
@@ -171,16 +173,21 @@
     setTimeout(first, 700); // give the pixel a moment to set _fbp
   }
 
+  var tapped = false;
   $('go').addEventListener('click', function (ev) {
-    ev.preventDefault();
     first();
-    send(true); // second call: fbp is set by now, marks "went to bot" / "pressed join"
+    if (!tapped) send(true); // second call: fbp and IP are known by now, marks "went to bot" / "pressed join"
+    tapped = true;
+    // personal link already here: let the tap open it natively, so Telegram opens straight from the gesture
+    if (personal && target) { $('go').href = target; return; }
+    ev.preventDefault();
     if (!personal) { setTimeout(function () { location.href = botUrl; }, 180); return; }
-    // wait up to 3 s for the personal link, then go to the public channel so nobody is stuck
+    // link still on its way: wait up to 7 s, then the public channel so nobody is stuck
+    $('btntext').textContent = T.wait || 'Opening Telegram…';
     var t0 = Date.now();
     (function go() {
       if (target) return void (location.href = target);
-      if (Date.now() - t0 > 3000) return void (location.href = fallback || '#');
+      if (Date.now() - t0 > 7000) return void (location.href = fallback || '#');
       setTimeout(go, 120);
     })();
   });
