@@ -16,7 +16,9 @@ var SHEETS = {
   clicks: ['ts', 'product', 'click_id', 'fbclid', 'fbc', 'fbp', 'ip', 'ua', 'utm_source', 'utm_campaign', 'utm_content', 'utm_term', 'to_bot_ts', 'invite_link'],
   starts: ['ts', 'product', 'user_key', 'tg_id', 'click_id', 'lead_status', 'reminders', 'last_remind_ts', 'blocked', 'lead_tries'],
   conversions: ['ts', 'product', 'event_id', 'click_id', 'event', 'value', 'currency', 'capi_status', 'tries', 'event_time'],
-  funnel: ['product', 'campaign', 'clicks', 'to_bot', 'bot_starts', 'start_rate', 'regs', 'deps', 'dep_sum', 'ftds', 'subs', 'unsubs'],
+  funnel: ['product', 'campaign', 'clicks', 'to_bot', 'bot_starts', 'start_rate', 'regs', 'deps', 'dep_sum', 'ftds', 'subs', 'unsubs', 'kind'],
+  // one row per day and product, for the charts on the Dashboard. Subs here are joins from ads, organic ones are separate.
+  daily: ['date', 'product', 'kind', 'clicks', 'taps', 'subs', 'unsubs', 'organic_subs', 'bot_starts', 'regs', 'deps', 'dep_sum'],
   joins: ['ts', 'product', 'user_key', 'tg_id', 'click_id', 'via', 'capi_status', 'left_ts', 'tries'],
   log: ['ts', 'level', 'message']
 };
@@ -59,12 +61,32 @@ function cfg() {
   // secrets can live in their own Script Properties so nobody has to edit the JSON:
   // TOKEN_<product> = bot token, CAPI_<product> = Meta CAPI token
   var props = PropertiesService.getScriptProperties();
+  // token_from / capi_from = take the secret of another product (several channels on one bot or one pixel)
+  // CHID_<product> = channel id the script looked up itself from channel_url (see resolveChannel)
   Object.keys(_cfg.products).forEach(function (k) {
     var p = _cfg.products[k];
-    p.bot_token = p.bot_token || props.getProperty('TOKEN_' + k) || '';
-    p.capi_token = p.capi_token || props.getProperty('CAPI_' + k) || '';
+    p.bot_token = p.bot_token || props.getProperty('TOKEN_' + k) || (p.token_from ? props.getProperty('TOKEN_' + p.token_from) : '') || '';
+    p.capi_token = p.capi_token || props.getProperty('CAPI_' + k) || (p.capi_from ? props.getProperty('CAPI_' + p.capi_from) : '') || '';
+    if (p.mode === 'channel' && !p.channel_id) p.channel_id = props.getProperty('CHID_' + k) || '';
+  });
+  Object.keys(_cfg.products).forEach(function (k) { // a token written in one product block is shared by token_from
+    var p = _cfg.products[k];
+    if (!p.bot_token && p.token_from && _cfg.products[p.token_from]) p.bot_token = _cfg.products[p.token_from].bot_token || '';
+    if (!p.capi_token && p.capi_from && _cfg.products[p.capi_from]) p.capi_token = _cfg.products[p.capi_from].capi_token || '';
   });
   return _cfg;
+}
+
+/** Products served by the same Telegram bot (one bot can be admin of several channels). */
+function siblings(p) {
+  return Object.keys(cfg().products).map(product).filter(function (x) { return p.bot_token && x.bot_token === p.bot_token; });
+}
+
+/** The product whose key goes into the bot's webhook: a product where people talk to the bot, if there is one. */
+function primaryOf(p) {
+  var s = siblings(p);
+  if (!s.length) return p;
+  return s.filter(function (x) { return !isChannel(x) || joinMode(x) === 'bot'; })[0] || s[0];
 }
 
 function product(key) {
@@ -102,9 +124,14 @@ function sheet(name) {
     sh.appendRow(SHEETS[name]);
     sh.setFrozenRows(1);
   } else if (!_headersChecked[name]) {
-    // an older version of the script made this sheet: add the new column names at the end
-    var head = sh.getRange(1, 1, 1, SHEETS[name].length).getValues()[0];
-    if (String(head[SHEETS[name].length - 1]) !== SHEETS[name][SHEETS[name].length - 1]) sh.getRange(1, 1, 1, SHEETS[name].length).setValues([SHEETS[name]]);
+    // an older version of the script made this sheet: add the new column names at the end.
+    // Checked once per 6 hours, not on every click: each read of the sheet costs time when many people click at once.
+    var cache = CacheService.getScriptCache(), ck = 'hdr_' + name + '_' + SHEETS[name].length;
+    if (!cache.get(ck)) {
+      var head = sh.getRange(1, 1, 1, SHEETS[name].length).getValues()[0];
+      if (String(head[SHEETS[name].length - 1]) !== SHEETS[name][SHEETS[name].length - 1]) sh.getRange(1, 1, 1, SHEETS[name].length).setValues([SHEETS[name]]);
+      cache.put(ck, '1', 21600);
+    }
   }
   _headersChecked[name] = true;
   return sh;
@@ -142,7 +169,14 @@ function tg(p, method, payload) {
   var r = UrlFetchApp.fetch('https://api.telegram.org/bot' + p.bot_token + '/' + method, {
     method: 'post', contentType: 'application/json', payload: JSON.stringify(payload), muteHttpExceptions: true
   });
-  if (r.getResponseCode() !== 200) log('error', p.key + ' telegram ' + method + ' ' + r.getResponseCode() + ' ' + r.getContentText().slice(0, 200));
+  if (r.getResponseCode() !== 200) {
+    // the same error on every click (say the bot lost its admin rights) is written once per 10 minutes, not thousands of times
+    var cache = CacheService.getScriptCache(), ck = 'err_' + p.key + '_' + method + '_' + r.getResponseCode();
+    if (!cache.get(ck)) {
+      cache.put(ck, '1', 600);
+      log('error', p.key + ' telegram ' + method + ' ' + r.getResponseCode() + ' ' + r.getContentText().slice(0, 200));
+    }
+  }
   return r;
 }
 
@@ -243,23 +277,91 @@ function doPost(e) {
 
 // ---------- click from the landing ----------
 
-function saveClick(q) {
+/**
+ * One row per click id. A new click is parked in a fast buffer (one Script Property per click) instead of the sheet:
+ * the visitor gets the answer in a fraction of a second even when many click at once, and the sheet is written
+ * in one batch every minute by flushClicks. Later calls from the same page (button tap) update the parked click,
+ * or the sheet row if it was already written. Everything else reads clicks through getClick, which sees both.
+ */
+var BUF = 'c_';
+var BUF_MAX_FLUSH = 300;
+
+function clickRow(p, q, inviteLink) {
+  return [Date.now(), p.key, q.cid, q.fbclid || '', q.fbc || '', q.fbp || '', q.ip || '', (q.ua || '').slice(0, 400),
+    q.utm_source || '', q.utm_campaign || '', q.utm_content || '', q.utm_term || '', q.go === '1' ? Date.now() : '', inviteLink || ''];
+}
+
+function sheetRow(a) {
+  var r = a.slice();
+  r[0] = new Date(r[0]);
+  if (r[12]) r[12] = new Date(r[12]);
+  return r;
+}
+
+function saveClick(q, inviteLink) {
   var p = product(q.p);
   if (!p || !ID_RE.test(q.cid || '')) return { ok: false };
+  var cache = CacheService.getScriptCache();
+  var props = PropertiesService.getScriptProperties();
+  var mark = 'clk_' + q.cid, bkey = BUF + q.cid;
   return withLock(function () {
-    var sh = sheet('clicks');
-    var row = findRow(sh, 3, q.cid);
-    if (row) {
-      // second call from the same page (button click): fill fbp/fbc if they appeared, mark "went to bot"
-      var c = rowObj(sh, 'clicks', row);
-      if (!c.fbp && q.fbp) sh.getRange(row, 6).setValue(q.fbp);
-      if (!c.fbc && q.fbc) sh.getRange(row, 5).setValue(q.fbc);
-      if (q.go === '1' && !c.to_bot_ts) sh.getRange(row, 13).setValue(now());
+    var buf = props.getProperty(bkey);
+    if (buf) {
+      var a = JSON.parse(buf);
+      if (!a[4] && q.fbc) a[4] = q.fbc;
+      if (!a[5] && q.fbp) a[5] = q.fbp;
+      if (!a[6] && q.ip) a[6] = q.ip;
+      if (q.go === '1' && !a[12]) a[12] = Date.now();
+      if (inviteLink && !a[13]) a[13] = inviteLink;
+      props.setProperty(bkey, JSON.stringify(a));
       return { ok: true, updated: true };
     }
-    sh.appendRow([now(), p.key, q.cid, q.fbclid || '', q.fbc || '', q.fbp || '', q.ip || '', (q.ua || '').slice(0, 400),
-      q.utm_source || '', q.utm_campaign || '', q.utm_content || '', q.utm_term || '', q.go === '1' ? now() : '', '']);
+    // already written to the sheet (or the cache forgot): find the row; a first call from the page is always new
+    if (cache.get(mark) || q.go === '1') {
+      var sh = sheet('clicks');
+      var row = findRow(sh, 3, q.cid);
+      if (row) {
+        var c = rowObj(sh, 'clicks', row);
+        if (!c.fbp && q.fbp) sh.getRange(row, 6).setValue(q.fbp);
+        if (!c.fbc && q.fbc) sh.getRange(row, 5).setValue(q.fbc);
+        if (!c.ip && q.ip) sh.getRange(row, 7).setValue(q.ip);
+        if (q.go === '1' && !c.to_bot_ts) sh.getRange(row, 13).setValue(now());
+        if (inviteLink && !c.invite_link) sh.getRange(row, 14).setValue(inviteLink);
+        return { ok: true, updated: true };
+      }
+    }
+    var fresh = clickRow(p, q, inviteLink);
+    try {
+      props.setProperty(bkey, JSON.stringify(fresh));
+    } catch (e) { // buffer full (flush stopped?): straight to the sheet, nothing is lost
+      sheet('clicks').appendRow(sheetRow(fresh));
+    }
+    cache.put(mark, '1', 21600);
     return { ok: true };
+  });
+}
+
+/** Writes parked clicks to the sheet in one batch. Time trigger every minute (setup) and before every funnel refresh. */
+function flushClicks() {
+  var props = PropertiesService.getScriptProperties();
+  return withLock(function () {
+    var all = props.getProperties();
+    var keys = Object.keys(all).filter(function (k) { return k.indexOf(BUF) === 0; });
+    if (!keys.length) return 0;
+    var bad = [], rows = [];
+    keys.forEach(function (k) {
+      var a = null;
+      try { a = JSON.parse(all[k]); } catch (e) { a = null; }
+      if (a && a.length === SHEETS.clicks.length) rows.push(a); else bad.push(k);
+    });
+    rows = rows.sort(function (x, y) { return x[0] - y[0]; }).slice(0, BUF_MAX_FLUSH);
+    if (rows.length) {
+      var sh = sheet('clicks');
+      sh.getRange(sh.getLastRow() + 1, 1, rows.length, SHEETS.clicks.length).setValues(rows.map(sheetRow));
+    }
+    rows.forEach(function (a) { props.deleteProperty(BUF + a[2]); });
+    bad.forEach(function (k) { props.deleteProperty(k); });
+    return rows.length;
   });
 }
 
@@ -274,23 +376,144 @@ function joinMode(p) { return (p && p.join) || 'link'; }
  * "request" mode = a join request the bot approves at once (it then knows the user before they are in).
  * The link's name is the click id, so the join is tied to the ad click.
  */
+/** "@name" from channel_url like https://t.me/name, so the channel id does not have to be looked up by hand. */
+function channelHandle(p) {
+  var m = String(p.channel_url || '').match(/t\.me\/([A-Za-z0-9_]{4,})\/?$/);
+  return m ? '@' + m[1] : '';
+}
+
+/** Finds the numeric channel id by its public @name once and keeps it in Script Properties (CHID_<product>). */
+function resolveChannel(p) {
+  if (!isChannel(p) || p.channel_id) return p && p.channel_id;
+  var handle = channelHandle(p);
+  if (!handle || !p.bot_token) return '';
+  var r = tg(p, 'getChat', { chat_id: handle });
+  var id = '';
+  try { id = r && r.getResponseCode() === 200 ? String(JSON.parse(r.getContentText()).result.id) : ''; } catch (e) { id = ''; }
+  if (id) {
+    p.channel_id = id;
+    PropertiesService.getScriptProperties().setProperty('CHID_' + p.key, id);
+  }
+  return id;
+}
+
 function joinLink(q) {
   var p = product(q.p);
-  if (!isChannel(p) || joinMode(p) === 'bot' || !p.channel_id) return { ok: false, reason: 'not a channel product' };
-  var saved = saveClick(q);
+  if (!isChannel(p) || joinMode(p) === 'bot') return { ok: false, reason: 'not a channel product' };
+  if (!ID_RE.test(q.cid || '')) return { ok: false };
+  // the link is made first and outside the lock, so many visitors at once do not wait for each other on Telegram
+  var cache = CacheService.getScriptCache();
+  var link = cache.get('inv_' + q.cid) || '';
+  if (!link) {
+    if (!p.channel_id) resolveChannel(p);
+    if (p.channel_id) {
+      // a ready link from the pool: no Telegram call while the visitor waits, and no Telegram rate limit at peaks
+      link = popPoolLink(p);
+      if (!link) link = newInviteLink(p, String(q.cid).slice(0, 32)); // pool empty: make one now, named by the click id
+      if (link) {
+        cache.put('inv_' + q.cid, link, 21600);
+        cache.put('lnk_' + link, q.cid, 21600);
+      }
+    } else {
+      log('error', p.key + ' channel id unknown, check channel_url and that the bot is in the channel');
+    }
+  }
+  var saved = saveClick(q, link);
   if (!saved.ok) return saved;
-  var sh = sheet('clicks');
-  var row = findRow(sh, 3, q.cid);
-  var c = row ? rowObj(sh, 'clicks', row) : {};
-  if (c.invite_link) return { ok: true, link: String(c.invite_link) };
-  var payload = { chat_id: p.channel_id, name: String(q.cid).slice(0, 32) };
+  if (!link) return { ok: false, reason: p.channel_id ? 'invite link failed' : 'channel id unknown', fallback: p.channel_url || '' };
+  return { ok: true, link: link };
+}
+
+// ---------- pool of ready invite links ----------
+// Telegram allows only a burst of about a dozen createChatInviteLink calls, then answers 429 for a few seconds.
+// So links are made ahead of time by the 1-minute job (refillPools) and a click only takes one from the pool.
+// Pool links are named p_<random>; which click took a link is kept in the cache and in the clicks sheet (invite_link).
+
+var POOL_SIZE = 80;                 // links kept ready per channel, override with "link_pool" in CONFIG
+var POOL_LINK_DAYS = 6;             // a link lives 7 days, older pool links are dropped and replaced
+var POOL_REFILL_MS = 45000;         // time the 1-minute job may spend making links
+var POOL_NAME_RE = /^p_[0-9a-f]{12}$/; // click ids from the page are 16 characters, so they never look like this
+
+function poolKey(p) { return 'pool_' + p.key; }
+function poolSize(p) { return p.link_pool !== undefined ? Number(p.link_pool) : POOL_SIZE; }
+
+function newInviteLink(p, name, retry) {
+  var payload = { chat_id: p.channel_id, name: name, expire_date: Math.floor(Date.now() / 1000) + 7 * 86400 };
   if (joinMode(p) === 'request') payload.creates_join_request = true; else payload.member_limit = 1;
   var r = tg(p, 'createChatInviteLink', payload);
-  var link = '';
-  try { link = r && r.getResponseCode() === 200 ? JSON.parse(r.getContentText()).result.invite_link : ''; } catch (e) { link = ''; }
-  if (!link) return { ok: false, reason: 'invite link failed', fallback: p.channel_url || '' };
-  if (row) sh.getRange(row, 14).setValue(link);
-  return { ok: true, link: link };
+  if (!r) return '';
+  var body = {};
+  try { body = JSON.parse(r.getContentText()); } catch (e) { body = {}; }
+  if (r.getResponseCode() === 200 && body.result) return body.result.invite_link || '';
+  if (retry && r.getResponseCode() === 429) return { wait: ((body.parameters && body.parameters.retry_after) || 3) * 1000 };
+  return '';
+}
+
+function readPool(props, p) {
+  try { return JSON.parse(props.getProperty(poolKey(p)) || '[]'); } catch (e) { return []; }
+}
+
+/** Takes the oldest fresh link from the channel's pool. Short lock: only a read and a write of one property. */
+function popPoolLink(p) {
+  if (!poolSize(p)) return '';
+  var props = PropertiesService.getScriptProperties();
+  return withLock(function () {
+    var pool = readPool(props, p), fresh = Date.now() - POOL_LINK_DAYS * 86400000, link = '';
+    var n = pool.length;
+    while (pool.length && !link) { var e = pool.shift(); if (e.t > fresh) link = e.l; }
+    if (pool.length !== n) props.setProperty(poolKey(p), JSON.stringify(pool));
+    return link;
+  });
+}
+
+/** 1-minute job: tops every channel's pool up to its size, waiting out Telegram's rate limit when it hits it. */
+function refillPools() {
+  var t0 = Date.now(), made = 0;
+  var props = PropertiesService.getScriptProperties();
+  Object.keys(cfg().products).forEach(function (k) {
+    var p = product(k);
+    if (!isChannel(p) || joinMode(p) === 'bot' || !poolSize(p)) return;
+    if (!p.channel_id) resolveChannel(p);
+    if (!p.channel_id || !p.bot_token) return;
+    var have = readPool(props, p).length, fresh = [];
+    while (have + fresh.length < poolSize(p) && Date.now() - t0 < POOL_REFILL_MS) {
+      var name = 'p_' + Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+      var res = newInviteLink(p, name, true);
+      if (res && res.wait) { Utilities.sleep(Math.min(res.wait, 15000)); continue; }
+      if (!res) break; // bot is not admin or the channel is gone: /check shows why
+      fresh.push({ l: res, t: Date.now() });
+      if (fresh.length % 10 === 0) { addToPool(props, p, fresh); have += fresh.length; made += fresh.length; fresh = []; }
+    }
+    if (fresh.length) { addToPool(props, p, fresh); made += fresh.length; }
+  });
+  return made;
+}
+
+function addToPool(props, p, links) {
+  withLock(function () {
+    var fresh = Date.now() - POOL_LINK_DAYS * 86400000;
+    var pool = readPool(props, p).filter(function (e) { return e.t > fresh; }).concat(links);
+    props.setProperty(poolKey(p), JSON.stringify(pool));
+  });
+}
+
+/** Which click took a pool link: cache first, then parked clicks, then the clicks sheet (column invite_link). */
+function clickByLink(url) {
+  if (!url) return '';
+  var hit = CacheService.getScriptCache().get('lnk_' + url);
+  if (hit) return hit;
+  var all = PropertiesService.getScriptProperties().getProperties();
+  for (var k in all) if (k.indexOf(BUF) === 0 && all[k].indexOf(url) >= 0) return k.slice(BUF.length);
+  var sh = sheet('clicks');
+  var row = findRow(sh, 14, url);
+  return row ? String(rowObj(sh, 'clicks', row).click_id || '') : '';
+}
+
+/** One minute job: parked clicks to the sheet, then fresh invite links into the pools. */
+function everyMinute() {
+  [flushClicks, refillPools].forEach(function (fn) {
+    try { fn(); } catch (err) { log('error', 'job ' + fn.name + ' ' + err); }
+  });
 }
 
 function productByChat(chatId) {
@@ -304,7 +527,9 @@ function isIn(m) { return !!m && (IN_STATUSES[m.status] || (m.status === 'restri
 
 /** Joined by one of our links (name = click id), or by any way after opening the bot ("bot" mode / organic). */
 function clickForJoin(p, link, tgId) {
-  if (link && link.name && ID_RE.test(link.name)) return { cid: String(link.name), via: joinMode(p) === 'request' ? 'request' : 'link' };
+  var via = joinMode(p) === 'request' ? 'request' : 'link';
+  if (link && link.name && POOL_NAME_RE.test(link.name)) { var pc = clickByLink(link.invite_link); if (pc) return { cid: pc, via: via }; }
+  else if (link && link.name && ID_RE.test(link.name)) return { cid: String(link.name), via: via };
   var starts = sheet('starts');
   var row = findRow(starts, 3, p.key + ':' + tgId);
   var cid = row ? String(rowObj(starts, 'starts', row).click_id || '') : '';
@@ -370,6 +595,12 @@ function handleChatMember(u) {
 }
 
 function getClick(cid) {
+  var buf = cid ? PropertiesService.getScriptProperties().getProperty(BUF + cid) : null;
+  if (buf) {
+    var a = sheetRow(JSON.parse(buf)), o = { _row: 0 };
+    SHEETS.clicks.forEach(function (h, i) { o[h] = a[i]; });
+    return o;
+  }
   var sh = sheet('clicks');
   var row = findRow(sh, 3, cid);
   return row ? rowObj(sh, 'clicks', row) : null;
@@ -394,9 +625,22 @@ function handleUpdate(p, upd) {
 
   var cmd = t.charAt(0) === '/' ? t.split(/[\s@]/)[0].toLowerCase() : '';
   if (ADMIN_COMMANDS[cmd]) {
-    // admin commands are silent for everyone else
-    if (isAdmin(tgId)) tg(p, 'sendMessage', { chat_id: chatId, text: ADMIN_COMMANDS[cmd](p), parse_mode: 'HTML', disable_web_page_preview: true });
+    // admin commands are silent for everyone else; a bot shared by several channels answers for all of them
+    if (isAdmin(tgId)) {
+      var family = cmd === '/help' ? [p] : siblings(p);
+      if (!family.length) family = [p];
+      var parts = cmd === '/check' ? [checkText(family)] : family.map(function (x) { return ADMIN_COMMANDS[cmd](x); });
+      parts.forEach(function (part) {
+        tg(p, 'sendMessage', { chat_id: chatId, text: part, parse_mode: 'HTML', disable_web_page_preview: true });
+      });
+    }
     return;
+  }
+  // a bot that only watches channels (link / request mode) does not talk to people
+  if (isChannel(p) && joinMode(p) !== 'bot') {
+    var talker = primaryOf(p);
+    if (isChannel(talker) && joinMode(talker) !== 'bot') return;
+    p = talker;
   }
 
   var userKey = p.key + ':' + tgId;
@@ -622,6 +866,7 @@ function sendReminders() {
 // ---------- stats ----------
 
 function funnelRows(productKey, since) {
+  flushClicks(); // clicks of the last minute are still parked: write them first so the numbers are complete
   var clicks = sheet('clicks').getDataRange().getValues().slice(1);
   var starts = sheet('starts').getDataRange().getValues().slice(1);
   var conv = sheet('conversions').getDataRange().getValues().slice(1);
@@ -682,8 +927,70 @@ var ADMIN_COMMANDS = {
   '/stats': function (p) { return statsText(p.key, null); },
   '/today': function (p) { return statsText(p.key, startOfToday()); },
   '/link': function (p) { return linkText(p); },
+  '/check': function (p) { return checkText([p]); },
   '/help': function (p) { return helpText(p); }
 };
+
+var _botId = {};
+function botId(p) {
+  if (_botId[p.bot_token]) return _botId[p.bot_token];
+  var r = tg(p, 'getMe', {});
+  try { _botId[p.bot_token] = r && r.getResponseCode() === 200 ? JSON.parse(r.getContentText()).result.id : ''; } catch (e) { _botId[p.bot_token] = ''; }
+  return _botId[p.bot_token];
+}
+
+function tgResult(r) {
+  try { return r && r.getResponseCode() === 200 ? JSON.parse(r.getContentText()).result : null; } catch (e) { return null; }
+}
+
+/**
+ * Launch check for every product: bot token, channel found, bot is admin with the right to invite,
+ * pixel and CAPI token, test mode. Used by /check in the bot and by checkChannels() in the editor.
+ */
+function checkText(list) {
+  var out = ['<b>Проверка перед запуском</b>'];
+  list.forEach(function (p) {
+    var lines = [];
+    var ok = true;
+    var bad = function (s) { ok = false; lines.push('❌ ' + s); };
+    if (!p.bot_token) bad('нет токена бота (TOKEN_' + p.key + ' или token_from)');
+    if (isChannel(p)) {
+      if (!p.channel_id) resolveChannel(p);
+      var chat = p.channel_id ? tgResult(tg(p, 'getChat', { chat_id: p.channel_id })) : null;
+      if (!chat) bad('канал не найден: проверь channel_url ' + esc(p.channel_url || '—'));
+      else {
+        var count = tgResult(tg(p, 'getChatMemberCount', { chat_id: p.channel_id }));
+        lines.push('✅ канал ' + esc(chat.title || '') + (count ? ' · ' + count + ' подписчиков' : ''));
+        var me = botId(p);
+        var mem = me ? tgResult(tg(p, 'getChatMember', { chat_id: p.channel_id, user_id: me })) : null;
+        if (!mem || (mem.status !== 'administrator' && mem.status !== 'creator')) bad('бот не админ канала: добавить в админы');
+        else if (mem.status === 'administrator' && !mem.can_invite_users) bad('у бота нет права «Пригласительные ссылки»');
+        else lines.push('✅ бот админ и может приглашать');
+      }
+    }
+    if (!p.pixel_id) bad('нет pixel_id');
+    if (!p.capi_token) bad('нет токена Conversions API (CAPI_' + p.key + ' или capi_from)');
+    else if (p.pixel_id) lines.push('✅ пиксель ' + esc(p.pixel_id) + ' и токен CAPI на месте');
+    if (p.test_event_code) lines.push('⚠️ тестовый режим включён (test_event_code), перед запуском рекламы убрать');
+    if (!p.landing_url) bad('нет landing_url');
+    out.push('', (ok ? '🟢 ' : '🔴 ') + '<b>' + esc(p.key) + '</b>', lines.join('\n'));
+  });
+  return out.join('\n');
+}
+
+/** Same check from the Apps Script editor: run it and read the log. */
+function checkChannels() {
+  var seen = {};
+  Object.keys(cfg().products).forEach(function (k) {
+    var p = product(k);
+    var fam = siblings(p);
+    if (!fam.length) fam = [p];
+    var id = fam.map(function (x) { return x.key; }).join(',');
+    if (seen[id]) return;
+    seen[id] = 1;
+    Logger.log(checkText(fam).replace(/<[^>]+>/g, ''));
+  });
+}
 
 function isAdmin(tgId) { return cfg().admin_ids.indexOf(String(tgId)) >= 0; }
 
@@ -785,6 +1092,7 @@ function helpText(p) {
     '/stats  воронка за всё время',
     '/today  воронка за сегодня',
     '/link  ссылка для рекламы и постбэки',
+    '/check  проверка перед запуском: канал, права бота, пиксель',
     '/help  эта подсказка',
     '',
     'Все данные в Google таблице, вкладка Dashboard.'
@@ -796,7 +1104,7 @@ function helpText(p) {
  * rewrites the "funnel" sheet. Each part is isolated so one failure does not stop the others.
  */
 function refreshFunnel() {
-  [retryCapi, sendReminders, writeFunnel].forEach(function (fn) {
+  [flushClicks, retryCapi, sendReminders, writeFunnel].forEach(function (fn) {
     try { fn(); } catch (err) { log('error', 'job ' + fn.name + ' ' + err); }
   });
 }
@@ -805,9 +1113,54 @@ function writeFunnel() {
   var sh = sheet('funnel');
   var rows = funnelRows('');
   sh.getRange(2, 1, Math.max(sh.getLastRow(), 2), SHEETS.funnel.length).clearContent();
+  if (rows.length) sh.getRange(2, 1, rows.length, SHEETS.funnel.length).setValues(rows.map(function (r) {
+    return [r.product, r.campaign, r.clicks, r.to_bot, r.bot_starts, r.clicks ? r.bot_starts / r.clicks : 0, r.regs, r.deps, r.dep_sum, r.ftds, r.subs, r.unsubs, kindOf(r.product)];
+  }));
+  writeDaily();
+}
+
+function kindOf(key) { var p = product(key); return isChannel(p) ? 'channel' : 'bot'; }
+
+function dayKey(v) {
+  var d = v instanceof Date ? v : new Date(v);
+  if (isNaN(d.getTime())) return '';
+  var tz = (typeof Session !== 'undefined' && Session.getScriptTimeZone && Session.getScriptTimeZone()) || 'Etc/UTC';
+  return Utilities.formatDate(d, tz, 'yyyy-MM-dd');
+}
+
+/** Rows per day and product: clicks, taps on the button, subscribers from ads and organic, unsubscribes, bot and money. */
+function dailyRows() {
+  flushClicks();
+  var agg = {};
+  var at = function (ts, prod) {
+    var d = dayKey(ts); if (!d || !prod) return null;
+    var k = d + '|' + prod;
+    return agg[k] || (agg[k] = { date: d, product: prod, clicks: 0, taps: 0, subs: 0, unsubs: 0, organic_subs: 0, bot_starts: 0, regs: 0, deps: 0, dep_sum: 0 });
+  };
+  sheet('clicks').getDataRange().getValues().slice(1).forEach(function (r) {
+    if (!r[2]) return;
+    var a = at(r[0], r[1]); if (a) a.clicks++;
+    if (r[12]) { var b = at(r[12], r[1]); if (b) b.taps++; }
+  });
+  sheet('joins').getDataRange().getValues().slice(1).forEach(function (r) {
+    var a = at(r[0], r[1]); if (a) { if (r[4]) a.subs++; else a.organic_subs++; }
+    if (r[7] && r[4]) { var b = at(r[7], r[1]); if (b) b.unsubs++; }
+  });
+  sheet('starts').getDataRange().getValues().slice(1).forEach(function (r) { var a = at(r[0], r[1]); if (a) a.bot_starts++; });
+  sheet('conversions').getDataRange().getValues().slice(1).forEach(function (r) {
+    var a = at(r[0], r[1]); if (!a) return;
+    if (r[4] === 'reg') a.regs++; else if (r[4] === 'dep' || r[4] === 'ftd') { a.deps++; a.dep_sum += Number(r[5]) || 0; }
+  });
+  return Object.keys(agg).sort().map(function (k) { return agg[k]; });
+}
+
+function writeDaily() {
+  var sh = sheet('daily');
+  var rows = dailyRows();
+  sh.getRange(2, 1, Math.max(sh.getLastRow(), 2), SHEETS.daily.length).clearContent();
   if (!rows.length) return;
-  sh.getRange(2, 1, rows.length, SHEETS.funnel.length).setValues(rows.map(function (r) {
-    return [r.product, r.campaign, r.clicks, r.to_bot, r.bot_starts, r.clicks ? r.bot_starts / r.clicks : 0, r.regs, r.deps, r.dep_sum, r.ftds, r.subs, r.unsubs];
+  sh.getRange(2, 1, rows.length, SHEETS.daily.length).setValues(rows.map(function (r) {
+    return [r.date, r.product, kindOf(r.product), r.clicks, r.taps, r.subs, r.unsubs, r.organic_subs, r.bot_starts, r.regs, r.deps, r.dep_sum];
   }));
 }
 
@@ -816,23 +1169,37 @@ function writeFunnel() {
 /** Creates the sheets and the 15-minute funnel trigger. */
 function setup() {
   Object.keys(SHEETS).forEach(sheet);
-  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'refreshFunnel') ScriptApp.deleteTrigger(t); });
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    var h = t.getHandlerFunction();
+    if (h === 'refreshFunnel' || h === 'flushClicks' || h === 'everyMinute') ScriptApp.deleteTrigger(t);
+  });
   ScriptApp.newTrigger('refreshFunnel').timeBased().everyMinutes(15).create();
+  ScriptApp.newTrigger('everyMinute').timeBased().everyMinutes(1).create();
   Logger.log('sheets and trigger ready');
 }
 
 /** Points every product bot to this web app and sets the bot profile. Run after each new deployment. */
 function setWebhooks() {
   var base = cfg().web_app_url || ScriptApp.getService().getUrl();
-  Object.keys(cfg().products).forEach(function (key) {
-    var p = product(key);
+  var done = {};
+  Object.keys(cfg().products).forEach(function (k) {
+    var p0 = product(k);
+    if (isChannel(p0)) resolveChannel(p0);
+    // one webhook per bot: products that share a bot share its webhook (the "primary" product's key)
+    if (p0.bot_token && done[p0.bot_token]) return;
+    if (p0.bot_token) done[p0.bot_token] = 1;
+    var p = primaryOf(p0);
+    var key = p.key;
     var url = base + '?r=tg&p=' + encodeURIComponent(key) + (p.webhook_secret ? '&s=' + encodeURIComponent(p.webhook_secret) : '');
     var r = tg(p, 'setWebhook', { url: url, allowed_updates: ['message', 'chat_member', 'chat_join_request'], drop_pending_updates: true });
-    tg(p, 'setMyCommands', { commands: [{ command: 'start', description: 'Get the bonus' }] });
+    // a bot that only watches channels has no public commands
+    var watcher = isChannel(p) && joinMode(p) !== 'bot';
+    tg(p, 'setMyCommands', { commands: watcher ? [] : [{ command: 'start', description: 'Get the bonus' }] });
     cfg().admin_ids.forEach(function (id) { // admins see their own menu
       tg(p, 'setMyCommands', { scope: { type: 'chat', chat_id: Number(id) }, commands: [
         { command: 'stats', description: 'Воронка за всё время' }, { command: 'today', description: 'Воронка за сегодня' },
-        { command: 'link', description: 'Ссылка для рекламы и постбэки' }, { command: 'help', description: 'Команды' }] });
+        { command: 'link', description: 'Ссылка для рекламы и постбэки' }, { command: 'check', description: 'Проверка перед запуском' },
+        { command: 'help', description: 'Команды' }] });
     });
     Logger.log(key + ': ' + (r ? r.getContentText() : 'no token'));
   });
