@@ -56,7 +56,7 @@ function createEnv(opts) {
     Logger: { log: (...a) => ctx.__logs.push(a.join(' ')) },
     __logs: [],
     PropertiesService: { getScriptProperties: () => ({
-      getProperty: k => (k === 'CONFIG' ? JSON.stringify(config) : ((opts.props || {})[k] || null)),
+      getProperty: k => (k === 'CONFIG' ? ((opts.props || {}).CONFIG || JSON.stringify(config)) : ((opts.props || {})[k] || null)),
       setProperty: (k, v) => { opts.props = opts.props || {}; opts.props[k] = String(v); },
       deleteProperty: k => { if (opts.props) delete opts.props[k]; },
       getProperties: () => Object.assign({ CONFIG: JSON.stringify(config) }, opts.props || {})

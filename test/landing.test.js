@@ -2,14 +2,14 @@
 const http = require('http'); const fs = require('fs'); const path = require('path');
 const { chromium, devices } = require('playwright');
 const hits = [];
-let joinDelay = 0, joinDead = false;
+let joinDelay = 0, joinDead = false, noLink = false;
 const root = path.join(__dirname, '..', 'docs');
 const srv = http.createServer((req, res) => {
   if (req.url.startsWith('/exec')) {
     const q = new URL(req.url, 'http://x').searchParams; hits.push(q);
     if (q.get('r') === 'join' && joinDead) { res.writeHead(500, { 'access-control-allow-origin': '*' }); return res.end('{}'); }
     const wait = q.get('r') === 'join' ? joinDelay : 0;
-    return void setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }); res.end(q.get('r') === 'join' ? JSON.stringify({ ok: true, link: 'https://t.me/+TESTLINK_' + q.get('cid') }) : '{"ok":true}'); }, wait);
+    return void setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }); res.end(q.get('r') === 'join' ? (noLink ? JSON.stringify({ ok: false, reason: 'invite link failed', fallback: 'https://t.me/et_tips' }) : JSON.stringify({ ok: true, link: 'https://t.me/+TESTLINK_' + q.get('cid') })) : '{"ok":true}'); }, wait);
   }
   let f = req.url.split('?')[0]; if (f === '/') f = '/index.html';
   if (f === '/config.js') { const c = fs.readFileSync(path.join(root, 'config.js'), 'utf8').replace(/https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec/, 'http://localhost:8799/exec').replace('ip_lookup: true', 'ip_lookup: false')
@@ -68,6 +68,12 @@ const srv = http.createServer((req, res) => {
       hits.length = 0; nav = ''; joinDead = true;
       await pg.goto('http://localhost:8799/?p=chan'); await pg.waitForTimeout(200);
       await pg.click('#go'); await pg.waitForTimeout(7600); joinDead = false;
+      return nav === 'https://t.me/et_tips';
+    })()],
+    ['channel mode: no personal link (bot not admin yet): tap goes to the public channel at once, no 7 s wait', await (async () => {
+      hits.length = 0; nav = ''; noLink = true;
+      await pg.goto('http://localhost:8799/?p=chan'); await pg.waitForTimeout(400);
+      await pg.click('#go'); await pg.waitForTimeout(600); noLink = false;
       return nav === 'https://t.me/et_tips';
     })()],
     ['real ET pages render: both channels with title, members and avatar', await (async () => {

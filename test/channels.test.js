@@ -235,6 +235,21 @@ check('46 pool refill stops quietly when the bot is not admin (no endless retrie
   assert.strictEqual(calls, 1);
 });
 
+check('47 sheet menu: one pixel and one CAPI token onto several channels without touching anything else', () => {
+  const ctx = env.ctx;
+  props.c_KEEPME000001 = '[1]';
+  const done = ctx.applyPixel(['et_tips', ' et_sport', 'nope'], 'px 777', 'NEWCAPI', 'TEST123');
+  assert.deepStrictEqual([...done], ['et_tips', 'et_sport']);
+  const conf = JSON.parse(ctx.PropertiesService.getScriptProperties().getProperty('CONFIG'));
+  assert.strictEqual(conf.products.et_tips.pixel_id, '777');
+  assert.strictEqual(conf.products.et_sport.test_event_code, 'TEST123');
+  assert.strictEqual(props.CAPI_et_tips, 'NEWCAPI');
+  assert.strictEqual(ctx.product('et_sport').capi_token, 'NEWCAPI');
+  assert.strictEqual(props.c_KEEPME000001, '[1]', 'parked clicks untouched');
+  assert.throws(() => ctx.applyPixel(['et_tips'], 'abc'));
+  delete props.c_KEEPME000001;
+});
+
 results.forEach(r => console.log(r[0], '|', r[1]));
 const failed = results.filter(r => r[0] === 'FAIL').length;
 console.log(`\n${results.length - failed}/${results.length} passed`);
