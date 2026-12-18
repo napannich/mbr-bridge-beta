@@ -22,9 +22,9 @@ window.MBR_CONFIG = {
         lang: "en"
       }
     },
-    // channel pages. pixel_id goes in when the pixel is ready.
+    // channel pages. pixel_id goes in when the pixel is ready (ET channels: client pixel).
     yetips: {
-      mode: "channel", join: "link", bot: "mbr_bridge_bot", pixel_id: "",
+      mode: "channel", join: "link", bot: "mbr_bridge_bot", pixel_id: "1177448804997644",
       channel_url: "https://t.me/yetips",
       texts: {
         title: "በረከት ስፖርት Tips",
@@ -34,7 +34,7 @@ window.MBR_CONFIG = {
       }
     },
     etsport: {
-      mode: "channel", join: "link", bot: "mbr_bridge_bot", pixel_id: "",
+      mode: "channel", join: "link", bot: "mbr_bridge_bot", pixel_id: "1177448804997644",
       channel_url: "https://t.me/Et_sport_news",
       texts: {
         title: "ET Sport",
