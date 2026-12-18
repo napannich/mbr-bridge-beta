@@ -324,6 +324,17 @@ check('49 alert_ids in CONFIG overrides who gets alerts', () => {
   assert.deepStrictEqual(out, [900, 901]);
 });
 
+check('50 a channel admin\'s own invite link (named by its admin) is organic, not an ad click', () => {
+  env.post({ r: 'tg', p: 'demo', s: 'hd' }, member(-100111, 9501, 'left', 'member', { invite_link: 'https://t.me/+ClientOwn', name: 'promo_1' }));
+  env.post({ r: 'tg', p: 'demo', s: 'hd' }, member(-100111, 9502, 'left', 'member', { invite_link: 'https://t.me/+NoName' }));
+  env.post({ r: 'tg', p: 'demo', s: 'hd' }, member(-100111, 9503, 'left', 'member'));
+  const rows = env.sheets.joins.rows.slice(1).filter(r => ['9501', '9502', '9503'].includes(String(r[3])));
+  assert.strictEqual(rows.length, 3);
+  assert.ok(rows.every(r => r[4] === ''), 'no click id');
+  assert.deepStrictEqual(rows.map(r => r[5]), ['other link: promo_1', 'other link', 'organic']);
+  assert.ok(!meta.some(e => ['sub_et_tips_9501', 'sub_et_tips_9502', 'sub_et_tips_9503'].includes(e.event_id)), 'no Subscribe to FB');
+});
+
 results.forEach(r => console.log(r[0], '|', r[1]));
 const failed = results.filter(r => r[0] === 'FAIL').length;
 console.log(`\n${results.length - failed}/${results.length} passed`);
