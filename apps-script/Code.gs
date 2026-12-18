@@ -172,6 +172,8 @@ function tg(p, method, payload) {
   if (r.getResponseCode() !== 200) {
     // the same error on every click (say the bot lost its admin rights) is written once per 10 minutes, not thousands of times
     var cache = CacheService.getScriptCache(), ck = 'err_' + p.key + '_' + method + '_' + r.getResponseCode();
+    // 429 on invite links is the normal pace limit while the pool refills: it waits and retries, nothing to fix
+    if (r.getResponseCode() === 429 && method === 'createChatInviteLink') return r;
     if (!cache.get(ck)) {
       cache.put(ck, '1', 600);
       log('error', p.key + ' telegram ' + method + ' ' + r.getResponseCode() + ' ' + r.getContentText().slice(0, 200));
@@ -632,15 +634,18 @@ function productByChat(chatId) {
 var IN_STATUSES = { member: 1, administrator: 1, creator: 1 };
 function isIn(m) { return !!m && (IN_STATUSES[m.status] || (m.status === 'restricted' && m.is_member)); }
 
-/** Joined by one of our links (name = click id), or by any way after opening the bot ("bot" mode / organic). */
+/** Joined by one of our links (pool link or one named by the click id), or by any way after opening the bot ("bot" mode / organic).
+ *  The channel's own invite links (made by its admins, e.g. "promo_1") are not ads: counted as organic, the link name is kept in via. */
 function clickForJoin(p, link, tgId) {
   var via = joinMode(p) === 'request' ? 'request' : 'link';
-  if (link && link.name && POOL_NAME_RE.test(link.name)) { var pc = clickByLink(link.invite_link); if (pc) return { cid: pc, via: via }; }
-  else if (link && link.name && ID_RE.test(link.name)) return { cid: String(link.name), via: via };
+  var name = link && link.name ? String(link.name) : '';
+  if (name && POOL_NAME_RE.test(name)) { var pc = clickByLink(link.invite_link); if (pc) return { cid: pc, via: via }; }
+  else if (name && ID_RE.test(name)) { var c = getClick(name); if (c && String(c.product) === p.key) return { cid: name, via: via }; }
   var starts = sheet('starts');
   var row = findRow(starts, 3, p.key + ':' + tgId);
   var cid = row ? String(rowObj(starts, 'starts', row).click_id || '') : '';
-  return { cid: cid, via: cid ? 'bot' : 'organic' };
+  if (cid) return { cid: cid, via: 'bot' };
+  return { cid: '', via: name ? 'other link: ' + name.slice(0, 40) : (link && link.invite_link ? 'other link' : 'organic') };
 }
 
 /** One subscriber = one Subscribe to Meta, however many times they leave and come back. */
